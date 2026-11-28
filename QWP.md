@@ -639,9 +639,10 @@ spent at once, so the 16 sweeps decide). A transport outage or an all-replica wi
 orphan budget; neither transient condition can itself quarantine persisted data. The
 `durable-ack-unavailable`,
 `durable-ack-persistent-failure`, and `primary-unavailable` orphan events expose the
-distinction to operators. The durable-ACK events report durable ACK alone; a slot
-quarantined because no endpoint confirmed its owner is reported by the `failed`
-event.
+distinction to operators. A `durable-ack-persistent-failure` means the final
+sweep reported a missing durable ACK; its count and elapsed time cover the whole
+capability-gap episode, including owner gaps. When an unconfirmed owner exhausts
+the budget, the drainer reports quarantine through `failed` instead.
 
 A foreground sender retries a symbol-dictionary catch-up entry that is too large for
 the current target forever because a larger-cap node may return. An orphan drainer
@@ -1193,9 +1194,15 @@ included -- and checks it there:
   control disabled. The refusal holds on every node, so it is handled as a rejected
   credential is (see [Reconnect, failover, and roles](#reconnect-failover-and-roles)):
   it ends the endpoint sweep, and only a sender that retries a rejected credential
-  retries it. QuestDB explains it in the response body, which the client reports as
-  `QwpUpgradeError.reason` and appends to the message, as in
+  retries it. When the client can read QuestDB's explanation, it reports it as
+  `QwpUpgradeError.reason` and appends it to the message, as in
   `[reason=owned_by refused: fx_ingest does not exist]`.
+
+`ownedBy` belongs to the connection, not to the journaled frames. When one
+sender adopts another's orphan slot, it replays with its **own** `ownedBy`, or
+without an owner if it has none configured. Use separate `storeAndForward.directory`
+roots for senders that require different owners. Likewise, drain pending frames
+before changing a slot's owner on restart.
 
 An endpoint that does not confirm the owner lacks the feature, as one that does not
 confirm a requested durable ACK lacks that, and a rolling upgrade clears both, so
@@ -1211,9 +1218,10 @@ offline or not the primary stays an ordinary retryable failure.
 
 A browser can neither set the header nor read the upgrade response. The browser
 client sends the owner in the `qwp_owned_by` URL parameter instead, which QuestDB
-reads when the header is absent, but it cannot confirm it: a server that predates
-the option ignores the parameter and creates the tables owned by the principal, and
-a refused owner fails the upgrade with the same opaque `QwpUpgradeError` as any
+reads when the header is absent. An older server ignores the parameter and applies
+its existing ownership rules: a successful upgrade does not mean that an external
+user can auto-create a table or that its group will own new columns. A server that
+refuses the owner fails the upgrade with the same opaque `QwpUpgradeError` as any
 rejected browser upgrade.
 
 ### Reconnect, failover, and roles
@@ -1304,13 +1312,14 @@ applies, the reconnect loop rethrows it without retrying, so no reconnect settin
 extends it. A credential is cluster-wide, so a node rejecting it reports a
 configuration error that walking on to a peer would only mask; the Java client applies
 the same rule. QuestDB also answers `403` to an `ownedBy` owner it refuses, which holds
-on every node as well; the error's `reason` then carries the server's explanation, so
-the two can be told apart. Every other rejected status keeps the sweep walking, including `404`,
-which one node can return mid-deploy while its peers are healthy, and a sweep mixing
-such attempts stays retryable if any one of them was. Node.js reports the plain-text
-body of any rejected upgrade as `QwpUpgradeError.reason` when the whole body arrives
-with the response headers, with control and other invisible characters removed and
-cut to 256 characters.
+on every node as well; the error's `reason` can distinguish an owner refusal from
+a rejected credential. Every other rejected status keeps the sweep walking,
+including `404`, which one node can return mid-deploy while its peers are healthy.
+A sweep mixing such attempts stays retryable if any one of them was. Node.js reports
+`QwpUpgradeError.reason` only for an uncompressed `text/plain` body that arrives
+in full with the response headers. It reads at most the first 4,096 bytes, removes
+control and other invisible characters, and caps the displayed reason at 256
+characters. Other responses retain the HTTP status without a reason.
 
 Note how this composes with health ranking. A non-orderly close demotes the endpoint
 it happened on, so a peer that answers `401` can rank ahead of the endpoint that just
@@ -1367,9 +1376,10 @@ Python clients deliver to their connection listeners, named by
 once per outage, `reconnected` or `failed-over` when a reconnect reaches the same
 or a different endpoint, `endpoint-attempt-failed` as each endpoint in a sweep
 fails, `all-endpoints-unreachable` once for a sweep that no endpoint accepted, and
-`auth-failed` when the server rejects the credentials, which ends the sweep. Unlike
-those clients, this one fires the success events only after the unacknowledged
-frames are replayed, so an endpoint that fails the replay is reported as
+`auth-failed` for a server `401` or `403`, including a Node ingress `403` refusing
+the requested `ownedBy` owner. This ends the sweep. Unlike those clients, this
+one fires the success events only after the unacknowledged frames are replayed,
+so an endpoint that fails the replay is reported as
 `endpoint-attempt-failed`. `durable-ack-unavailable`,
 `durable-ack-persistent-failure` and `primary-unavailable` report store-and-forward
 conditions on the same stream. Egress sessions report the same connection events,

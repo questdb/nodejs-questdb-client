@@ -657,10 +657,11 @@ export interface QwpBrowserIngressOptions
    * A browser cannot set the `X-QWP-Owned-By` upgrade header, so the owner
    * travels in the `qwp_owned_by` URL parameter of every `/write/v4` upgrade.
    * Nor can it read the upgrade response, so unlike Node.js it cannot confirm
-   * that the server set the owner: a server that predates the option ignores
-   * the parameter and creates tables owned by the principal, and a refused
-   * owner fails the upgrade as an opaque `QwpUpgradeError`. Needs QuestDB
-   * Enterprise with access control enabled.
+   * that the server set the owner. An older server ignores the parameter and
+   * applies its existing ownership rules; a successful upgrade does not mean
+   * an external user can auto-create a table. A server that refuses the owner
+   * fails the upgrade as an opaque `QwpUpgradeError`. Needs QuestDB Enterprise
+   * with access control enabled.
    */
   ownedBy?: string;
   /**

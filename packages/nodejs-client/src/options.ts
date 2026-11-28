@@ -21,7 +21,10 @@ import {
   assertNoQwpIngressRouting,
 } from "../../client-core/src/_qwp/_internal/option-sections";
 import { validateQwpInitialConnectMode } from "../../client-core/src/_qwp/_internal/reconnecting-ingress-connection";
-import { validateQwpOwnedBy } from "../../client-core/src/_qwp/owned-by";
+import {
+  assertNoQwpOwnedByHeaderConflict,
+  validateQwpOwnedBy,
+} from "../../client-core/src/_qwp/owned-by";
 import type { QwpNodeIngressOptions, QwpNodeUdpOptions } from "./qwp";
 
 /**
@@ -31,12 +34,15 @@ import type { QwpNodeIngressOptions, QwpNodeUdpOptions } from "./qwp";
  */
 const qwpConnectStrings = new WeakMap<SenderOptions, string>();
 
-/** @ignore Ingress options resolved from a ws/wss connect string. */
+/** @ignore Resolved ingress options, retaining the connect string's owned_by. */
 const qwpConfigs = new WeakMap<SenderOptions, QwpNodeIngressOptions>();
 
-/** @ignore Returns the QWP ingress options these options resolved to. */
+/** @ignore Applies the current owner and headers when a Sender takes its options. */
 function qwpConfig(options: SenderOptions): QwpNodeIngressOptions | undefined {
-  return qwpConfigs.get(options);
+  const parsed = qwpConfigs.get(options);
+  if (!parsed) return undefined;
+  const { ownedBy, headers } = options.qwp?.webSocket ?? {};
+  return { ...parsed, ownedBy: ownedBy ?? parsed.ownedBy, headers };
 }
 
 /**
@@ -106,6 +112,8 @@ function resolveQwpConfig(
     agent: configuredAgent,
     authorization,
     failoverUrls,
+    ownedBy,
+    headers,
     ...ingressOverrides
   } = options.qwp?.webSocket ?? {};
   const logger = options.log ?? options.qwp?.webSocket?.log ?? log;
@@ -133,6 +141,9 @@ function resolveQwpConfig(
       log: logger,
     },
   });
+  // Validate both spellings now. Keep the string's owner in the cache so
+  // qwpConfig() can apply or remove a typed override without reparsing.
+  assertNoQwpOwnedByHeaderConflict(ownedBy ?? resolved.ownedBy, headers);
   const ingress =
     failoverUrls === undefined ? resolved : { ...resolved, failoverUrls };
   // These endpoints arrive after the QWP schema has finished, so they are the

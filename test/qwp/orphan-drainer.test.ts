@@ -723,11 +723,11 @@ describe("QWP Node orphan drainer", () => {
     await drainer.close();
   });
 
-  it("quarantines a slot only once its producer's owner stayed unconfirmed", async () => {
+  it("quarantines a slot only once the adopting sender's owner stayed unconfirmed", async () => {
     // One endpoint that leaves the owner unconfirmed is a capability gap the
     // session rides out, so it leaves the slot for a later scan. An exhausted
     // gap is terminal: replaying the slot anywhere would auto-create tables
-    // without the owner its producer named.
+    // without the owner the adopting sender requested.
     const rootDirectory = await root();
     const directory = await recordSlot(rootDirectory, "unconfirmed-owner");
     const gap = new QwpOwnedByMismatchError(

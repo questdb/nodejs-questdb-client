@@ -199,9 +199,9 @@ export interface QwpNodeUpgradeRejection {
   statusMessage?: string;
   headers: IncomingHttpHeaders;
   /**
-   * The response body as UTF-8 text, when the whole of it arrived together
-   * with the headers; at most its first 4,096 bytes. A `text/plain` body is
-   * the reason the error reports.
+   * The UTF-8 text of an uncompressed `text/plain` rejection. The default
+   * transport reads at most the first 4,096 bytes and only if the whole body
+   * arrived with the headers.
    */
   body?: string;
 }
@@ -252,21 +252,27 @@ function classifyUpgradeRejection(
   );
 }
 
-/**
- * The reason a rejected upgrade gives: its `text/plain` body, sanitized for
- * display, or undefined when it has none, or another kind of body, such as a
- * proxy's HTML error page. Whoever answers the upgrade writes it, a proxy
- * included, so it reaches messages and logs only as display-safe text.
- */
-function rejectionReason(
-  rejection: QwpNodeUpgradeRejection,
-): string | undefined {
-  if (rejection.body === undefined) return undefined;
-  const mediaType = headerValue(rejection.headers, "content-type")
+function isPlainTextRejection(headers: IncomingHttpHeaders): boolean {
+  const encoding = headerValue(headers, "content-encoding")?.toLowerCase();
+  const mediaType = headerValue(headers, "content-type")
     ?.split(";", 1)[0]
     .trim()
     .toLowerCase();
-  if (mediaType !== "text/plain") return undefined;
+  return (
+    mediaType === "text/plain" &&
+    (encoding === undefined || encoding === "identity")
+  );
+}
+
+function rejectionReason(
+  rejection: QwpNodeUpgradeRejection,
+): string | undefined {
+  if (
+    rejection.body === undefined ||
+    !isPlainTextRejection(rejection.headers)
+  ) {
+    return undefined;
+  }
   const reason = sanitizeQwpDisplayText(rejection.body.trim()).trim();
   return reason || undefined;
 }
@@ -283,29 +289,25 @@ function readRejectedUpgradeBody(
   response: IncomingMessage,
   done: (body: string | undefined) => void,
 ): void {
-  const chunks: Buffer[] = [];
-  let length = 0;
-  const collect = (chunk: Buffer): void => {
-    if (length >= MAX_REJECTED_UPGRADE_BODY_BYTES) return;
-    chunks.push(chunk);
-    length += chunk.byteLength;
-  };
-  response.on("data", collect);
-  // A peer that drops the connection mid-body errors the response, and the
-  // rejection is still reported, just without a reason.
+  // A connection dropped mid-body is still an HTTP rejection.
   response.on("error", () => undefined);
-  // The bytes that came with the headers are parsed after this event returns,
-  // within the same socket read, and reach `collect` before the check phase.
-  setImmediate(() => {
-    response.off("data", collect);
+  if (!isPlainTextRejection(response.headers)) {
     response.resume();
-    done(
-      response.complete
-        ? Buffer.concat(chunks)
-            .subarray(0, MAX_REJECTED_UPGRADE_BODY_BYTES)
-            .toString("utf8")
-        : undefined,
+    done(undefined);
+    return;
+  }
+  // Node parses the rest of the current socket read after the response event.
+  // Leave the stream paused so read(n) takes only the prefix, even if several
+  // chunks arrived. Never wait for a later read to finish an incomplete body.
+  setImmediate(() => {
+    const length = Math.min(
+      response.readableLength,
+      MAX_REJECTED_UPGRADE_BODY_BYTES,
     );
+    const prefix: Buffer | null =
+      response.complete && length > 0 ? response.read(length) : null;
+    response.resume();
+    done(prefix?.toString("utf8"));
   });
 }
 
@@ -404,12 +406,16 @@ export interface QwpNodeIngressOptions
    * auto-created at all. The `owned_by` connect-string key.
    *
    * Sent as `X-QWP-Owned-By` on every `/write/v4` upgrade, reconnects,
-   * failovers and orphan drains included, and checked there. A server that
-   * refuses the owner answers 403, which fails the connection like a rejected
-   * credential, with the server's explanation in `QwpUpgradeError.reason`. A
-   * server that does not confirm the owner, because it predates the option,
-   * fails it with QwpOwnedByMismatchError rather than auto-create tables
-   * without the owner. Needs QuestDB Enterprise with access control enabled.
+   * failovers and orphan drains included, and checked there. The journal does
+   * not store the owner: an orphan drainer uses the adopting sender's
+   * `ownedBy`. Use separate journal roots when senders that adopt sibling
+   * slots need different owners.
+   *
+   * A server that refuses the owner answers 403, which fails the connection
+   * like a rejected credential. `QwpUpgradeError.reason` can carry the
+   * server's explanation. If the server does not confirm the owner, the
+   * connection fails with {@link QwpOwnedByMismatchError} before any frames
+   * are sent. Needs QuestDB Enterprise with access control enabled.
    */
   ownedBy?: string;
   /**

@@ -5,6 +5,7 @@ import { createServer as createTcpServer } from "node:net";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -12,6 +13,7 @@ import {
   createQwpNodeSender,
   encodeQwpFrame,
   QWP_EGRESS_MESSAGE,
+  QWP_RECONNECT_EVENT_KIND,
   QWP_SERVER_ROLE,
   QWP_STATUS,
   QWP_UPGRADE_ERROR_KIND,
@@ -20,15 +22,14 @@ import {
   QwpOwnedByMismatchError,
   QwpUpgradeError,
   Sender,
-  type SenderOptions,
+  SenderOptions,
 } from "../../packages/nodejs-client/src";
 // Internal: the package root exports neither the ingress-session factory nor
-// the raw WebSocket connector, nor the store-and-forward journal.
+// the raw WebSocket connector.
 import {
   connectQwpNodeIngress,
   connectQwpNodeWebSocket,
 } from "../../packages/nodejs-client/src/qwp";
-import { QwpNodeFileReplayStore } from "../../packages/nodejs-client/src/qwp-node/file-replay-store";
 import {
   encodeQwpOwnedBy,
   validateQwpOwnedBy,
@@ -72,6 +73,7 @@ interface OwnerServer {
    * that predates the option does, and a string echoes that value instead.
    */
   echo: "request" | null | string;
+  acknowledge: boolean;
   /** Rejects every upgrade with this status and text/plain body instead. */
   reject?: { status: number; body?: string };
   /** Drops every open connection, as a server that went away does. */
@@ -124,7 +126,7 @@ async function ownerServer(): Promise<OwnerServer> {
     let sequence = 0n;
     socket.on("message", (payload) => {
       received.push(new Uint8Array(payload as Buffer));
-      socket.send(okResponse(sequence++));
+      if (server.acknowledge) socket.send(okResponse(sequence++));
     });
   });
   await new Promise<void>((resolve, reject) => {
@@ -137,6 +139,7 @@ async function ownerServer(): Promise<OwnerServer> {
     requests,
     received,
     echo: "request",
+    acknowledge: true,
     terminateConnections: () => {
       for (const client of wss.clients) client.terminate();
     },
@@ -213,22 +216,27 @@ async function rawUpgradeServer(
   return `ws://127.0.0.1:${(tcp.address() as AddressInfo).port}/write/v4`;
 }
 
-/**
- * A rejected upgrade with `body`, its Content-Type and Content-Length overridden
- * when given, so that a test can send headers that do not describe the body.
- */
 function rejection(
   status: string,
-  body: string,
-  contentType = "text/plain",
-  contentLength?: string,
+  body: string | Buffer,
+  headers: {
+    contentType?: string;
+    contentLength?: number;
+    contentEncoding?: string;
+  } = {},
 ): Buffer {
-  const bytes = Buffer.from(body, "utf8");
+  const bytes = typeof body === "string" ? Buffer.from(body, "utf8") : body;
+  const lines = [
+    `HTTP/1.1 ${status}`,
+    "Connection: close",
+    `Content-Type: ${headers.contentType ?? "text/plain"}`,
+    `Content-Length: ${headers.contentLength ?? bytes.byteLength}`,
+  ];
+  if (headers.contentEncoding) {
+    lines.push(`Content-Encoding: ${headers.contentEncoding}`);
+  }
   return Buffer.concat([
-    Buffer.from(
-      `HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Type: ${contentType}\r\nContent-Length: ${contentLength ?? bytes.byteLength}\r\n\r\n`,
-      "latin1",
-    ),
+    Buffer.from(lines.join("\r\n") + "\r\n\r\n", "latin1"),
     bytes,
   ]);
 }
@@ -249,9 +257,13 @@ function switchingProtocols(request: string, ownedBy: Buffer): Buffer {
   ]);
 }
 
-async function upgradeFailure(url: string): Promise<QwpUpgradeError> {
+async function upgradeFailure(
+  url: string,
+  headers?: Record<string, string>,
+): Promise<QwpUpgradeError> {
   const error = await connectQwpNodeWebSocket({
     url,
+    headers,
     closeTimeoutMs: 100,
   }).then(
     async (connection) => {
@@ -451,11 +463,20 @@ describe("QWP owned_by upgrade", () => {
       body: "owned_by refused: bob is not part of group team",
     };
     const next = await ownerServer();
-    const error = await connectQwpNodeWebSocket({
+    const onEvent = vi.fn();
+    const sender = createQwpNodeSender({
       url: refusing.url,
       failoverUrls: [next.url],
       ownedBy: "team",
-    }).catch((caught: unknown) => caught);
+      initialConnectMode: "off",
+      reconnect: { onEvent },
+    });
+    let error: unknown;
+    try {
+      error = await sender.connect().catch((caught: unknown) => caught);
+    } finally {
+      await sender.close();
+    }
     expect(error).toBeInstanceOf(QwpUpgradeError);
     expect(error).toMatchObject({
       kind: QWP_UPGRADE_ERROR_KIND.AUTHENTICATION,
@@ -466,6 +487,14 @@ describe("QWP owned_by upgrade", () => {
       message:
         "QWP WebSocket upgrade rejected with HTTP 403 Forbidden [reason=owned_by refused: bob is not part of group team]",
     } satisfies Partial<QwpUpgradeError>);
+    expect(onEvent.mock.calls).toEqual([
+      [
+        expect.objectContaining({
+          kind: QWP_RECONNECT_EVENT_KIND.AUTH_FAILED,
+          cause: error,
+        }),
+      ],
+    ]);
     expect(refusing.requests).toEqual([{ path: "/write/v4", ownedBy: "team" }]);
     expect(next.requests).toEqual([]);
   });
@@ -485,7 +514,9 @@ describe("QWP owned_by upgrade", () => {
       ),
     ).toBe("owned_by refused: access control is disabled");
     expect(
-      await reasonOf(rejection("400 Bad Request", "<p>no</p>", "text/html")),
+      await reasonOf(
+        rejection("400 Bad Request", "<p>no</p>", { contentType: "text/html" }),
+      ),
     ).toBeUndefined();
     expect(
       await reasonOf(rejection("400 Bad Request", " \r\n\t ")),
@@ -495,17 +526,65 @@ describe("QWP owned_by upgrade", () => {
     // the client waits for no more of it.
     expect(
       await reasonOf(
-        rejection("400 Bad Request", "owned_by refused", "text/plain", "17"),
+        rejection("400 Bad Request", "owned_by refused", { contentLength: 17 }),
         false,
       ),
     ).toBeUndefined();
   });
 
+  it("omits the reason for a content-coded rejection", async () => {
+    const status = "503 Service Unavailable";
+    const url = await rawUpgradeServer(
+      rejection(status, gzipSync("temporarily unavailable"), {
+        contentEncoding: "gzip",
+      }),
+    );
+    const error = await upgradeFailure(url, { "Accept-Encoding": "gzip" });
+    expect(error.reason).toBeUndefined();
+    expect(error.message).toBe(
+      `QWP WebSocket upgrade rejected with HTTP ${status}`,
+    );
+  });
+
+  it.each(["text/plain", "text/html"])(
+    "bounds body copies for a complete %s rejection",
+    async (contentType) => {
+      // Padding puts the byte limit before the separate 256-character display limit.
+      const padding = " ".repeat(4094);
+      const url = await rawUpgradeServer(
+        rejection("403 Forbidden", padding + "é" + "ignored".repeat(600), {
+          contentType,
+          contentEncoding: "Identity",
+        }),
+      );
+      const plain = contentType === "text/plain";
+      const concat = vi.spyOn(Buffer, "concat");
+      try {
+        expect((await upgradeFailure(url)).reason).toBe(
+          plain ? "é" : undefined,
+        );
+        // Slicing *after* concatenation gives the same reason, but copies the
+        // entire body (even HTML). Check only copies containing our payload.
+        for (const result of concat.mock.results) {
+          if (result.type === "return" && result.value.includes(padding)) {
+            expect(result.value.byteLength).toBeLessThanOrEqual(
+              plain ? 4096 : 0,
+            );
+          }
+        }
+      } finally {
+        concat.mockRestore();
+      }
+    },
+  );
+
   it("names the reason in the message, made safe to display", async () => {
     const failure = async (body: string) =>
       upgradeFailure(
         await rawUpgradeServer(
-          rejection("400 Bad Request", body, "Text/Plain; charset=utf-8"),
+          rejection("400 Bad Request", body, {
+            contentType: "Text/Plain; charset=utf-8",
+          }),
         ),
       );
 
@@ -573,6 +652,35 @@ describe("QWP owned_by sender", () => {
     ]);
   });
 
+  it.each([
+    ["", undefined, OWNER, OWNER_ENCODED],
+    ["owned_by=from_string;", undefined, OWNER, OWNER_ENCODED],
+    ["owned_by=from_string;", "initial", OWNER, OWNER_ENCODED],
+    ["owned_by=from_string;", "initial", undefined, "from_string"],
+    ["", "initial", undefined, undefined],
+  ] as const)(
+    "resolves the current owner when building a Sender (%s, %s → %s)",
+    async (key, initial, updated, expected) => {
+      const server = await ownerServer();
+      const options = new SenderOptions(
+        `ws::addr=127.0.0.1:${new URL(server.url).port};${key}`,
+        initial === undefined
+          ? undefined
+          : { qwp: { webSocket: { ownedBy: initial } } },
+      );
+      options.qwp = { webSocket: { ownedBy: updated } };
+      const sender = new Sender(options);
+      try {
+        await sender.connect();
+        expect(server.requests).toEqual([
+          { path: "/write/v4", ownedBy: expected },
+        ]);
+      } finally {
+        await sender.close();
+      }
+    },
+  );
+
   it("rejects an owner also spelled as a header when the sender is created", async () => {
     // A configuration error, like a blank owner: the lazy factories report it
     // rather than leave it to the first connect() or flush().
@@ -604,6 +712,10 @@ describe("QWP owned_by sender", () => {
           },
         } as SenderOptions),
     ).toThrow(conflict);
+
+    const parsed = new SenderOptions("ws::addr=127.0.0.1:1;owned_by=team_a;");
+    parsed.qwp = { webSocket: { headers: { "X-QWP-Owned-By": "team_b" } } };
+    expect(() => new Sender(parsed)).toThrow(conflict);
 
     // The header on its own is still the caller's escape hatch.
     const sender = createQwpNodeSender({
@@ -713,16 +825,31 @@ describe("QWP owned_by sender", () => {
   });
 
   it("drains an orphan slot under the owner its adopting sender names", async () => {
-    // A drainer connects with the options of the sender that adopted the slot,
-    // so the tables the replay auto-creates get that sender's owner too.
+    // Leave a producer frame unacknowledged. The drainer must resend the same
+    // bytes, but its upgrade names the adopter rather than the producer.
     const server = await ownerServer();
     const root = await temporaryDirectory();
     const orphanDirectory = join(root, "ghost");
-    const orphan = new QwpNodeFileReplayStore({ directory: orphanDirectory });
-    await orphan.load();
-    await orphan.append({ frameSequence: 0n, payload: Uint8Array.of(7, 7) });
-    await orphan.close();
+    const payload = Uint8Array.of(7, 7);
+    server.acknowledge = false;
+    const producer = await connectQwpNodeIngress({
+      url: server.url,
+      ownedBy: "original_owner",
+      senderId: "ghost",
+      storeAndForward: { directory: root },
+    });
+    try {
+      await producer.publishFrame(payload);
+      await vi.waitFor(() => expect(server.received).toEqual([payload]));
+      expect(server.requests).toEqual([
+        { path: "/write/v4", ownedBy: "original_owner" },
+      ]);
+    } finally {
+      await producer.close();
+    }
 
+    server.requests.length = 0;
+    server.acknowledge = true;
     const session = await connectQwpNodeIngress({
       url: server.url,
       ownedBy: "team_a",
@@ -736,7 +863,7 @@ describe("QWP owned_by sender", () => {
     try {
       await vi.waitFor(
         async () => {
-          expect(server.received).toContainEqual(Uint8Array.of(7, 7));
+          expect(server.received).toEqual([payload, payload]);
           expect(
             (await readdir(orphanDirectory)).filter((name) =>
               name.endsWith(".sfa"),

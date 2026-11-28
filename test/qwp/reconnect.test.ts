@@ -4654,8 +4654,10 @@ describe("QWP ingress reconnect and replay", () => {
     await session.publishFrame(Uint8Array.of(7));
     await vi.waitFor(() => expect(connection.sent).toEqual([Uint8Array.of(7)]));
     expect(factoryCalls).toBe(3);
-    // Each refused sweep is reported with the gap as its cause, but the
-    // durable-ACK events report durable ACK only.
+    await session.close(); // drain onEvent before inspecting the sweeps
+    expect(session.metrics.droppedConnectionNotifications).toBe(0);
+    // Each refused sweep is reported with the owner gap as its cause, without
+    // a durable-ACK event.
     expect(
       events
         .filter(
@@ -4675,7 +4677,6 @@ describe("QWP ingress reconnect and replay", () => {
             QWP_RECONNECT_EVENT_KIND.DURABLE_ACK_PERSISTENT_FAILURE,
       ),
     ).toBe(false);
-    await session.close();
   });
 
   it("rides out an unconfirmed owner once foreground SF connected", async () => {
@@ -4751,7 +4752,7 @@ describe("QWP ingress reconnect and replay", () => {
     // The writable endpoints lack the feature, which a rolling upgrade clears,
     // so an orphan rides the gap out within the settle budget and quarantines
     // the slot only once it runs out: replaying it elsewhere would auto-create
-    // tables without the owner its producer named.
+    // tables without the owner the adopting sender requested.
     const events: QwpReconnectEvent[] = [];
     let factoryCalls = 0;
     const session = await QwpIngressSession.connect(
@@ -4788,7 +4789,10 @@ describe("QWP ingress reconnect and replay", () => {
     expect(failure?.message).toMatch(
       /^QWP owned_by remained unconfirmed for an orphan replay slot \[attempts=16\/16, episodeMs=[\d.]+\]: QWP server did not confirm owned_by/,
     );
-    // The durable-ACK events report durable ACK only.
+    // session.closed does not wait for onEvent. Drain the inbox and verify
+    // close didn't drop the notification we're checking for.
+    await session.close();
+    expect(session.metrics.droppedConnectionNotifications).toBe(0);
     expect(
       events.some(
         (event) =>
@@ -4797,7 +4801,6 @@ describe("QWP ingress reconnect and replay", () => {
             QWP_RECONNECT_EVENT_KIND.DURABLE_ACK_PERSISTENT_FAILURE,
       ),
     ).toBe(false);
-    await session.close();
   });
 
   it("shares one orphan capability-gap budget between durable ACK and owned_by", async () => {
