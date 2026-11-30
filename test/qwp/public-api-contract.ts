@@ -178,12 +178,14 @@ const queryOptionsContract: QwpEgressQueryOptions = {
   errorPosition: true,
   stats: true,
   countRows: true,
+  designatedTimestamp: true,
   skipRows: 100,
   maxRows: 50n,
 };
 
 // What the query-details options report: the error's position, and the
-// statistics and whole-result row count on the completion.
+// statistics, whole-result row count and designated timestamp on the
+// completion.
 function queryDetailsContract(
   completion: QwpQueryCompletion,
   error: QwpEgressQueryError,
@@ -192,6 +194,10 @@ function queryDetailsContract(
   const stats: QwpQueryStats | undefined = completion.stats;
   const rowCount: bigint | undefined =
     completion.kind === "result-end" ? completion.rowCount : undefined;
+  const designatedTimestamp: number | undefined =
+    completion.kind === "result-end"
+      ? completion.designatedTimestamp
+      : undefined;
   const timings: readonly bigint[] = stats
     ? [
         stats.compileNanos,
@@ -204,6 +210,7 @@ function queryDetailsContract(
   const position: number | undefined = error.position;
   const unsupportedRequestId: bigint = unsupported.requestId;
   void rowCount;
+  void designatedTimestamp;
   void timings;
   void jitCompiled;
   void position;

@@ -548,9 +548,11 @@ data. Tune the default four-slot pool with the session's `bufferPoolSize`.
 A query can also ask for what `/exec` reports besides the rows. With
 `errorPosition: true` a `QwpEgressQueryError` carries `position`, the offset into
 the SQL string the error points at; `stats: true` adds compile, execution and
-client-wait times and JIT use to the completion as `stats`; and `countRows: true`
-adds the size of the whole result as `rowCount`. `skipRows` and `maxRows` read a
-result one page at a time, like SQL `LIMIT`. These options need a server that
+client-wait times and JIT use to the completion as `stats`; `countRows: true`
+adds the size of the whole result as `rowCount`; and `designatedTimestamp: true`
+adds the index of the result's designated timestamp column as
+`designatedTimestamp`. `skipRows` and `maxRows` read a result one page at a time,
+like SQL `LIMIT`. These options need a server that
 advertises the `QUERY_DETAILS` capability; see
 [QWP.md](QWP.md#error-positions-statistics-row-counts-and-paging) for how older
 servers are handled.

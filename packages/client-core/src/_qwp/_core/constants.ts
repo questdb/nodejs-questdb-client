@@ -93,8 +93,9 @@ export const QWP_EGRESS_CAPABILITY = {
   COMPRESSION: 0x00000004,
   /**
    * The server honours the query-details bits of `query_flags`: error
-   * positions, execution statistics, row counts and row windows. A server
-   * without it ignores those bits and answers with the baseline frames.
+   * positions, execution statistics, row counts, row windows and designated
+   * timestamps. A server without it ignores those bits and answers with the
+   * baseline frames.
    */
   QUERY_DETAILS: 0x00000010,
 } as const;
@@ -143,6 +144,13 @@ export const QWP_QUERY_FLAG_SKIP_ROWS = 0x20;
  * QWP_QUERY_FLAG_SKIP_ROWS is set too. Zero streams only the schema.
  */
 export const QWP_QUERY_FLAG_MAX_ROWS = 0x40;
+/**
+ * `query_flags` bit: RESULT_END ends with `designated_timestamp:i32`, after the
+ * statistics block when QWP_QUERY_FLAG_STATS is set too: the zero-based index
+ * of the result column that is the designated timestamp, or -1 when the
+ * result has none.
+ */
+export const QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP = 0x80;
 export const QWP_RESET_MASK_DICTIONARY = 0x01;
 
 export const QWP_SERVER_ROLE = {

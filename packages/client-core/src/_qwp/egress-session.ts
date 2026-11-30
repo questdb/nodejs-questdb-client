@@ -7,6 +7,7 @@ import {
   QWP_COMPRESSION_CODEC,
   QWP_EGRESS_CAPABILITY,
   QWP_QUERY_FLAG_COUNT_ROWS,
+  QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
@@ -190,8 +191,9 @@ export interface QwpEgressQueryOptions {
    * come from the SQL engine, such as the cancellation `cancel()` sends, carry
    * no position.
    *
-   * Silently omitted, like `stats` and `countRows`, when the server does not
-   * advertise QUERY_DETAILS, so it is safe during a rolling upgrade.
+   * Silently omitted, like `stats`, `countRows` and `designatedTimestamp`,
+   * when the server does not advertise QUERY_DETAILS, so it is safe during a
+   * rolling upgrade.
    */
   errorPosition?: boolean;
   /**
@@ -210,6 +212,15 @@ export interface QwpEgressQueryOptions {
    * QUERY_DETAILS.
    */
   countRows?: boolean;
+  /**
+   * Ask the server which column of the result is its designated timestamp,
+   * which the result's completion then carries as `designatedTimestamp`: the
+   * column's index in the schema of the first batch, or -1 when the result has
+   * none, as QuestDB's `/exec` reports it in `timestamp`. Ignored by
+   * statements, and silently omitted when the server does not advertise
+   * QUERY_DETAILS.
+   */
+  designatedTimestamp?: boolean;
   /**
    * Rows to leave out at the start of the result set, like the offset of SQL
    * `LIMIT`. Zero, the default, leaves out none. A non-negative safe integer,
@@ -257,6 +268,7 @@ interface QwpReplayableQueryRequest {
   readonly errorPosition: boolean;
   readonly stats: boolean;
   readonly countRows: boolean;
+  readonly designatedTimestamp: boolean;
   /** Absent rather than zero when no rows are skipped. */
   readonly skipRows?: number | bigint;
   readonly maxRows?: number | bigint;
@@ -1575,6 +1587,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       errorPosition: options.errorPosition === true,
       stats: options.stats === true,
       countRows: options.countRows === true,
+      designatedTimestamp: options.designatedTimestamp === true,
       // Skipping no rows is no row window, so it needs no capability.
       skipRows: skipRows === 0 || skipRows === 0n ? undefined : skipRows,
       maxRows,
@@ -2332,6 +2345,9 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       if (request.errorPosition) queryFlags |= QWP_QUERY_FLAG_ERROR_POSITION;
       if (request.stats) queryFlags |= QWP_QUERY_FLAG_STATS;
       if (request.countRows) queryFlags |= QWP_QUERY_FLAG_COUNT_ROWS;
+      if (request.designatedTimestamp) {
+        queryFlags |= QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP;
+      }
       if (request.skipRows !== undefined) {
         queryFlags |= QWP_QUERY_FLAG_SKIP_ROWS;
       }

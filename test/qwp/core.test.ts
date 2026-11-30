@@ -34,6 +34,7 @@ import {
   QWP_INGRESS_SERVER_INFO_CAPABILITY,
   QWP_MAGIC,
   QWP_QUERY_FLAG_COUNT_ROWS,
+  QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
@@ -1471,6 +1472,18 @@ describe("QWP egress codec", () => {
           ),
         ),
       ).toEqual([0x1c]);
+      // Neither does the designated timestamp, whose bit makes the flags a
+      // two-byte varint ahead of the window values.
+      expect(
+        afterBinds(
+          windowed(
+            QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP |
+              QWP_QUERY_FLAG_SKIP_ROWS |
+              QWP_QUERY_FLAG_MAX_ROWS,
+            { skipRows: 2, maxRows: 3 },
+          ),
+        ),
+      ).toEqual([0xe0, 0x01, 2, 3]);
     });
 
     it("requires a row-window value exactly when its flag is set", () => {
@@ -1600,6 +1613,87 @@ describe("QWP egress codec", () => {
       expect(extreme).not.toHaveProperty("rowCount");
     });
 
+    it("decodes the RESULT_END designated timestamp after the other trailers", () => {
+      // A column index, or -1 for a result without a designated timestamp.
+      for (const index of [0, 1, QWP_MAX_COLUMNS_PER_TABLE - 1, -1]) {
+        expect(
+          decodeQwpEgressMessageWithQueryFlags(
+            resultEnd((writer) => writer.writeInt32(index)),
+            QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
+          ),
+        ).toEqual(
+          expect.objectContaining({
+            kind: "result-end",
+            totalRows: 123n,
+            designatedTimestamp: index,
+          }),
+        );
+      }
+
+      const all = decodeQwpEgressMessageWithQueryFlags(
+        resultEnd((writer) => {
+          writeQwpVarint(writer, 9); // the row count comes first
+          statsBlock([1, 2, 3, 4], 0x01)(writer); // then the statistics
+          writer.writeInt32(2); // and the designated timestamp last
+        }),
+        QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP |
+          QWP_QUERY_FLAG_STATS |
+          QWP_QUERY_FLAG_COUNT_ROWS |
+          QWP_QUERY_FLAG_ERROR_POSITION,
+      );
+      expect(all).toMatchObject({
+        kind: "result-end",
+        totalRows: 123n,
+        rowCount: 9n,
+        stats: {
+          compileNanos: 1n,
+          executeNanos: 2n,
+          countNanos: 3n,
+          clientWaitNanos: 4n,
+          jitCompiled: true,
+        },
+        designatedTimestamp: 2,
+      });
+
+      // Statements and errors carry none, whatever the request asked for.
+      expect(
+        decodeQwpEgressMessageWithQueryFlags(
+          execDone(),
+          QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
+        ),
+      ).not.toHaveProperty("designatedTimestamp");
+      expect(
+        decodeQwpEgressMessageWithQueryFlags(
+          queryError(),
+          QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
+        ),
+      ).not.toHaveProperty("designatedTimestamp");
+      // Nor does a result that did not ask for it.
+      expect(
+        decodeQwpEgressMessageWithQueryFlags(resultEnd(), 0),
+      ).not.toHaveProperty("designatedTimestamp");
+    });
+
+    it("rejects a designated timestamp that names no result column", () => {
+      for (const index of [
+        -2,
+        QWP_MAX_COLUMNS_PER_TABLE,
+        -2_147_483_648,
+        2_147_483_647,
+      ]) {
+        expect(() =>
+          decodeQwpEgressMessageWithQueryFlags(
+            resultEnd((writer) => writer.writeInt32(index)),
+            QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
+          ),
+        ).toThrow(
+          new QwpProtocolError(
+            `designated timestamp ${index} is not a result column index or -1`,
+          ),
+        );
+      }
+    });
+
     it("reads only the JIT bit of the statistics flags", () => {
       for (const [statsFlags, jitCompiled] of [
         [0x00, false],
@@ -1719,6 +1813,32 @@ describe("QWP egress codec", () => {
           queryError((writer) => writer.writeInt32(14).writeUint8(0)),
           QWP_QUERY_FLAG_ERROR_POSITION,
           /QUERY_ERROR has 1 unexpected trailing byte/,
+        ],
+        // the designated timestamp: unasked, cut short, or run on
+        [
+          resultEnd((writer) => writer.writeInt32(1)),
+          0,
+          /RESULT_END has 4 unexpected trailing byte/,
+        ],
+        [
+          execDone((writer) => writer.writeInt32(1)),
+          QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
+          /EXEC_DONE has 4 unexpected trailing byte/,
+        ],
+        [
+          resultEnd((writer) => writer.writeUint16(1)),
+          QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
+          /truncated QWP payload while reading designated timestamp/,
+        ],
+        [
+          resultEnd(statsBlock([1, 2, 3, 4], 0)),
+          QWP_QUERY_FLAG_STATS | QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
+          /truncated QWP payload while reading designated timestamp/,
+        ],
+        [
+          resultEnd((writer) => writer.writeInt32(1).writeUint8(0)),
+          QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
+          /RESULT_END has 1 unexpected trailing byte/,
         ],
       ];
       for (const [frame, queryFlags, error] of cases) {

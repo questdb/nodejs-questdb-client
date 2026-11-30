@@ -1674,9 +1674,10 @@ const session = await connectQwpBrowserEgress({
 ### Error positions, statistics, row counts and paging
 
 Per-query options ask QuestDB for what `/exec` reports besides the rows: where an
-error points in the SQL text, how long the query took, and how many rows a result
-has while it is read one page at a time. They need a server whose `SERVER_INFO`
-advertises the `QUERY_DETAILS` capability (`QWP_EGRESS_CAPABILITY.QUERY_DETAILS`).
+error points in the SQL text, how long the query took, how many rows a result
+has while it is read one page at a time, and which of its columns is the
+designated timestamp. They need a server whose `SERVER_INFO` advertises the
+`QUERY_DETAILS` capability (`QWP_EGRESS_CAPABILITY.QUERY_DETAILS`).
 
 ```typescript
 import { QwpEgressQueryError } from "@questdb/browser-client";
@@ -1690,12 +1691,15 @@ try {
     countRows: true,
     stats: true,
     errorPosition: true,
+    designatedTimestamp: true,
   });
   for await (const batch of page) render(batch);
   const completion = await page.completion;
   if (completion.kind === "result-end") {
     // totalRows counts the rows of this page, rowCount those of the result.
     showPager(offset, completion.totalRows, completion.rowCount);
+    // A column index, or -1 when the result has no designated timestamp.
+    markTimeColumn(completion.designatedTimestamp);
   }
   showTimings(completion.stats);
 } catch (error) {
@@ -1732,6 +1736,10 @@ try {
   `totalRows` still counts the rows the stream carried. When `maxRows` ends the
   stream first, the server counts the remaining rows without sending them, which
   can take as long as reading them and runs under the server's query timeout.
+- `designatedTimestamp: true` adds `designatedTimestamp` to a result's
+  completion: the index of the column that is the result's designated
+  timestamp, in the schema of the first batch, or -1 when the result has none,
+  as `/exec` reports it in `timestamp`. Statements ignore it.
 - `skipRows` and `maxRows` bound the rows a query streams, like SQL
   `LIMIT skipRows, skipRows + maxRows` around it: the first `skipRows` rows are
   left out, and at most `maxRows` follow. `maxRows: 0` streams only the schema, in
@@ -1739,8 +1747,9 @@ try {
   2^63 - 1. A server with `QUERY_DETAILS` ignores the window and the row count
   for statements.
 
-The client drops `errorPosition`, `stats` and `countRows` on an endpoint without
-`QUERY_DETAILS`, as it drops `resetDictionary` on one without `QUERY_FLAGS`, so
+The client drops `errorPosition`, `stats`, `countRows` and `designatedTimestamp`
+on an endpoint without `QUERY_DETAILS`, as it drops `resetDictionary` on one
+without `QUERY_FLAGS`, so
 they are safe during a rolling upgrade: the reports are simply absent. A row
 window cannot be dropped that way, because such a server would stream the whole
 result. A query with a positive `skipRows` or any `maxRows` therefore rejects with
@@ -1759,9 +1768,10 @@ between a row window and SQL `LIMIT` in advance.
 
 The low-level `encodeQwpQueryRequest()` takes the raw flags
 (`QWP_QUERY_FLAG_ERROR_POSITION`, `QWP_QUERY_FLAG_STATS`,
-`QWP_QUERY_FLAG_COUNT_ROWS`, `QWP_QUERY_FLAG_SKIP_ROWS` and
-`QWP_QUERY_FLAG_MAX_ROWS`) together with the `skipRows` and `maxRows` values the
-last two require, and `decodeQwpEgressMessageWithQueryFlags(bytes, queryFlags)`
+`QWP_QUERY_FLAG_COUNT_ROWS`, `QWP_QUERY_FLAG_SKIP_ROWS`,
+`QWP_QUERY_FLAG_MAX_ROWS` and `QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP`) together
+with the `skipRows` and `maxRows` values the row-window flags require, and
+`decodeQwpEgressMessageWithQueryFlags(bytes, queryFlags)`
 reads the trailers those flags add to `RESULT_END`, `EXEC_DONE` and
 `QUERY_ERROR`. `decodeQwpEgressMessage(bytes)` keeps its single parameter, so it
 stays safe to pass straight to `map()`, and rejects those trailers.

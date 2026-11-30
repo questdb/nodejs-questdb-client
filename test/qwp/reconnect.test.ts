@@ -37,6 +37,7 @@ import {
   QWP_FLAG_DEFER_COMMIT,
   QWP_EGRESS_MESSAGE,
   QWP_QUERY_FLAG_COUNT_ROWS,
+  QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
@@ -8101,6 +8102,67 @@ describe("QWP egress reconnect and replay", () => {
         await expect(query.completion).resolves.toMatchObject({
           rowCount: 5n,
           stats: { executeNanos: 1_000n },
+        });
+        await session.close();
+      }
+    });
+
+    it("asks a replacement endpoint for the designated timestamp it supports", async () => {
+      // A flag without a field of its own: dropped for an endpoint without
+      // QUERY_DETAILS, whose baseline RESULT_END then decodes, and asked for
+      // again from one with it.
+      const designatedResultEnd = (requestId: bigint, index: number) => {
+        const payload = new QwpByteWriter()
+          .writeUint8(QWP_EGRESS_MESSAGE.RESULT_END)
+          .writeBigUint64(requestId);
+        writeQwpVarint(payload, 0); // final sequence
+        writeQwpVarint(payload, 0); // total rows
+        payload.writeInt32(index);
+        return encodeQwpFrame(payload.toUint8Array());
+      };
+      const designated = encodeQwpQueryRequest({
+        requestId: 0n,
+        sql: "select 1",
+        queryFlags: QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
+      });
+      const baseline = encodeQwpQueryRequest({
+        requestId: 0n,
+        sql: "select 1",
+      });
+      {
+        const {
+          session,
+          connections: [first, second],
+        } = await failoverSession([DETAILS, QWP_EGRESS_CAPABILITY.QUERY_FLAGS]);
+        const query = await session.query("select 1", {
+          designatedTimestamp: true,
+        });
+        expect(first.sent[0]).toEqual(designated);
+        first.drop();
+        await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+        expect(second.sent[0]).toEqual(baseline);
+        second.receive(resultEnd(query.requestId));
+        const completion = await query.completion;
+        expect(completion).toMatchObject({ kind: "result-end" });
+        expect(completion).not.toHaveProperty("designatedTimestamp");
+        await session.close();
+      }
+      {
+        const {
+          session,
+          connections: [first, second],
+        } = await failoverSession([QWP_EGRESS_CAPABILITY.QUERY_FLAGS, DETAILS]);
+        const query = await session.query("select 1", {
+          designatedTimestamp: true,
+        });
+        expect(first.sent[0]).toEqual(baseline);
+        first.drop();
+        await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+        expect(second.sent[0]).toEqual(designated);
+        second.receive(designatedResultEnd(query.requestId, 0));
+        await expect(query.completion).resolves.toMatchObject({
+          kind: "result-end",
+          designatedTimestamp: 0,
         });
         await session.close();
       }

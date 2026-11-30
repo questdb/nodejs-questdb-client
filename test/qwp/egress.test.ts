@@ -21,6 +21,7 @@ import {
   QWP_MAX_COLUMNS_PER_TABLE,
   QWP_MAX_ZSTD_DECOMPRESSED_SIZE,
   QWP_QUERY_FLAG_COUNT_ROWS,
+  QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
@@ -229,6 +230,11 @@ function execDone(
   writeQwpVarint(payload, rowsAffected);
   trailer?.(payload);
   return encodeQwpFrame(payload.toUint8Array());
+}
+
+/** The `designated_timestamp:i32` QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP appends. */
+function designatedTimestamp(index: number): TerminalTrailer {
+  return (writer) => void writer.writeInt32(index);
 }
 
 /** The statistics block QWP_QUERY_FLAG_STATS appends. */
@@ -4501,6 +4507,7 @@ describe("QwpEgressSession query details", () => {
     errorPosition: true,
     stats: true,
     countRows: true,
+    designatedTimestamp: true,
   };
 
   async function openSession(
@@ -4536,10 +4543,16 @@ describe("QwpEgressSession query details", () => {
       return requestTail(connection.sent[0], query.requestId, "select 1");
     };
 
+    // The designated timestamp's 0x80 makes the flags a two-byte varint.
     expect(await capture(DETAILS, ALL_REPORTS)).toEqual([
-      QWP_QUERY_FLAG_ERROR_POSITION |
+      0x80 |
+        QWP_QUERY_FLAG_ERROR_POSITION |
         QWP_QUERY_FLAG_STATS |
         QWP_QUERY_FLAG_COUNT_ROWS,
+      QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP >> 7,
+    ]);
+    expect(await capture(DETAILS, { designatedTimestamp: true })).toEqual([
+      0x80, 0x01,
     ]);
     // The window values follow the flags, skip_rows first; 300 takes two
     // varint bytes.
@@ -4551,7 +4564,7 @@ describe("QwpEgressSession query details", () => {
         skipRows: 300,
         maxRows: 0n,
       }),
-    ).toEqual([0x7d, 0xac, 0x02, 0x00]);
+    ).toEqual([0xfd, 0x01, 0xac, 0x02, 0x00]);
     // Skipping no rows is no row window.
     expect(await capture(DETAILS, { skipRows: 0, maxRows: 5 })).toEqual([
       QWP_QUERY_FLAG_MAX_ROWS,
@@ -4593,6 +4606,7 @@ describe("QwpEgressSession query details", () => {
       QWP_QUERY_FLAG_COUNT_ROWS,
       QWP_QUERY_FLAG_SKIP_ROWS,
       QWP_QUERY_FLAG_MAX_ROWS,
+      QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
     ];
     for (const bits of [capabilities, flags]) {
       let union = 0;
@@ -4619,6 +4633,7 @@ describe("QwpEgressSession query details", () => {
     expect(QWP_QUERY_FLAG_COUNT_ROWS).toBe(0x10);
     expect(QWP_QUERY_FLAG_SKIP_ROWS).toBe(0x20);
     expect(QWP_QUERY_FLAG_MAX_ROWS).toBe(0x40);
+    expect(QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP).toBe(0x80);
   });
 
   it("reports the row count and statistics on a result's completion", async () => {
@@ -4683,6 +4698,61 @@ describe("QwpEgressSession query details", () => {
     await session.close();
   });
 
+  it("reports the designated timestamp on a result's completion", async () => {
+    const { connection, session } = await openSession();
+    const query = await session.query("select * from x", {
+      designatedTimestamp: true,
+      countRows: true,
+      stats: true,
+    });
+    connection.receive(firstResultBatch(query.requestId));
+    connection.receive(
+      resultEnd(query.requestId, 3n, 0n, (writer) => {
+        writeQwpVarint(writer, 3); // rows in the whole result set
+        queryStats([1, 2, 0, 0], false)(writer);
+        designatedTimestamp(1)(writer); // the last trailer
+      }),
+    );
+    for await (const batch of query) expect(batch.rowCount).toBe(3);
+    await expect(query.completion).resolves.toMatchObject({
+      kind: "result-end",
+      totalRows: 3n,
+      rowCount: 3n,
+      stats: { compileNanos: 1n, executeNanos: 2n },
+      designatedTimestamp: 1,
+    });
+
+    // -1: a result without a designated timestamp. The views report it too.
+    const views = await session.queryViews("select * from x", () => undefined, {
+      designatedTimestamp: true,
+    });
+    // The connection's dictionary already holds the first query's two symbols.
+    connection.receive(symbolDeltaBatch(views.requestId, 0, 2, [], 1));
+    connection.receive(
+      resultEnd(views.requestId, 1n, 0n, designatedTimestamp(-1)),
+    );
+    const viewsDone = await views.completion;
+    expect(viewsDone).toMatchObject({
+      kind: "result-end",
+      totalRows: 1n,
+      designatedTimestamp: -1,
+    });
+    expect(viewsDone).not.toHaveProperty("rowCount");
+    expect(viewsDone).not.toHaveProperty("stats");
+
+    // A query that does not ask is sent without the flag, and its baseline
+    // RESULT_END carries none.
+    const plain = await session.query("select * from x");
+    expect(
+      requestTail(connection.sent[2], plain.requestId, "select * from x"),
+    ).toEqual([]);
+    connection.receive(symbolDeltaBatch(plain.requestId, 0, 2, [], 1));
+    connection.receive(resultEnd(plain.requestId, 1n, 0n));
+    for await (const batch of plain) expect(batch.rowCount).toBe(1);
+    expect(await plain.completion).not.toHaveProperty("designatedTimestamp");
+    await session.close();
+  });
+
   it("reports statistics on result views and on a statement's completion", async () => {
     const { connection, session } = await openSession();
     const views = await session.queryViews("select * from x", () => undefined, {
@@ -4720,6 +4790,7 @@ describe("QwpEgressSession query details", () => {
       },
     });
     expect(insertDone).not.toHaveProperty("rowCount");
+    expect(insertDone).not.toHaveProperty("designatedTimestamp");
     await session.close();
   });
 
@@ -4903,6 +4974,21 @@ describe("QwpEgressSession query details", () => {
       "adds statistics nobody asked for",
       { countRows: false },
       queryStats([1, 2, 3, 4], false),
+    ],
+    [
+      "omits a designated timestamp that was asked for",
+      { designatedTimestamp: true },
+      undefined,
+    ],
+    [
+      "adds a designated timestamp nobody asked for",
+      { designatedTimestamp: false },
+      designatedTimestamp(0),
+    ],
+    [
+      "names a designated timestamp no result can have",
+      { designatedTimestamp: true },
+      designatedTimestamp(-2),
     ],
   ] as const)(
     "fails a session whose RESULT_END %s",
