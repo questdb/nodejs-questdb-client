@@ -89,6 +89,19 @@ keys they correspond to, so a typed `reconnect: { onEvent }` keeps the
 `reconnect_*` or `failover_*` budgets the string sets, while `reconnect: false`
 still disables reconnecting.
 
+A `Sender` built from a connect string copies `qwp.webSocket.headers` when the
+`SenderOptions` is created and again when the `Sender` is built, and sends that
+copy on every connection, reconnects included. Edits to the object you passed
+in are not seen after the `SenderOptions` is created, and no edit reaches a
+`Sender` that already exists: build a new `Sender` to send different headers.
+The copies keep a sender from sending headers meant for another sender built
+from the same options object. The `Sender` reads `headers` and `ownedBy` from
+the `SenderOptions.qwp` it is given, so replacing that section before building
+the `Sender` replaces both: typed headers the new section leaves out are
+dropped, and an `ownedBy` it leaves out falls back to the connect string's
+`owned_by`. Every other typed value keeps the value it had when the
+`SenderOptions` was created.
+
 Typed `ExtraOptions.qwp` sections are transport-specific, and a mismatched or
 unknown section is rejected rather than ignored: `webSocket` applies only to
 `ws::`/`wss::` and `udp` only to `udp::`, and each takes that sender's complete

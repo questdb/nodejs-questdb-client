@@ -572,8 +572,12 @@ describe("QWP owned_by upgrade", () => {
 
   it("omits the reason for a content-coded rejection", async () => {
     const status = "503 Service Unavailable";
+    // ISO-8859-1 decodes any byte sequence, so only the Content-Encoding check
+    // keeps the compressed bytes out of the reason. Under UTF-8, gzip's magic
+    // number would fail to decode with or without that check.
     const url = await rawUpgradeServer(
       rejection(status, gzipSync("temporarily unavailable"), {
+        contentType: "text/plain; charset=iso-8859-1",
         contentEncoding: "gzip",
       }),
     );
@@ -718,6 +722,58 @@ describe("QWP owned_by sender", () => {
     } finally {
       await Promise.all(senders.map((sender) => sender.close()));
     }
+  });
+
+  it("sends the headers a connect-string Sender copied, reconnects included", async () => {
+    // QWP.md: edits to the caller's map stop counting once the options are
+    // created, and no edit reaches a Sender that already exists.
+    const server = await ownerServer();
+    const headers = { Authorization: "Bearer first" };
+    const options = await SenderOptions.fromConfig(
+      `ws::addr=${new URL(server.url).host};reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=20;`,
+      { qwp: { webSocket: { headers } } },
+    );
+    headers.Authorization = "Bearer edited";
+    const sender = new Sender(options);
+    options.qwp!.webSocket!.headers!.Authorization = "Bearer late";
+    try {
+      await sender.connect();
+      server.terminateConnections();
+      await vi.waitFor(() => expect(server.requests).toHaveLength(2), {
+        timeout: 5_000,
+      });
+    } finally {
+      await sender.close();
+    }
+    expect(server.requests.map((r) => r.authorization)).toEqual([
+      "Bearer first",
+      "Bearer first",
+    ]);
+  });
+
+  it("takes typed headers from the qwp section a connect-string Sender is given", async () => {
+    // The Sender reads headers from SenderOptions.qwp when it is built, so a
+    // replaced section replaces them, and one without headers sends none.
+    const server = await ownerServer();
+    const options = new SenderOptions(`ws::addr=${new URL(server.url).host};`, {
+      qwp: { webSocket: { headers: { Authorization: "Bearer parsed" } } },
+    });
+    for (const qwp of [
+      { webSocket: { headers: { Authorization: "Bearer replaced" } } },
+      {},
+    ]) {
+      options.qwp = qwp;
+      const sender = new Sender(options);
+      try {
+        await sender.connect();
+      } finally {
+        await sender.close();
+      }
+    }
+    expect(server.requests.map((r) => r.authorization)).toEqual([
+      "Bearer replaced",
+      undefined,
+    ]);
   });
 
   it.each([

@@ -197,6 +197,13 @@ type QwpExtraOptions = {
    * win when both forms set the same option -- `initialConnectMode` over
    * `initial_connect_retry`, for example. A `log` here is used when no
    * top-level logger is supplied.
+   *
+   * With a connect string, the `headers` object passed here is copied when
+   * the options are created, and the Sender copies `headers` again when it is
+   * built: later edits do not reach that Sender, reconnects included. The
+   * Sender reads `headers` and `ownedBy` from `SenderOptions.qwp.webSocket` as
+   * it stands when the Sender is built, and every other value as it stood when
+   * the options were created.
    */
   webSocket?: Omit<QwpNodeIngressOptions, "url">;
   /**
