@@ -1273,9 +1273,10 @@ describe("QWP unified Node client configuration", () => {
     ).toThrow("ingress.ownedBy must not be empty or blank");
 
     // Spelled again through the headers escape hatch, whichever section
-    // carries the header, it is rejected when the client is created.
-    const conflict =
-      "an X-QWP-Owned-By header cannot be combined with the 'ownedBy' option";
+    // carries the header, it is rejected when the client is created, naming
+    // the owner as the caller spelled it.
+    const conflict = (option: string) =>
+      `an X-QWP-Owned-By header cannot be combined with the '${option}' option`;
     expect(() =>
       createQwpNodeClient({
         cluster: {
@@ -1284,12 +1285,25 @@ describe("QWP unified Node client configuration", () => {
         },
         ingress: { ownedBy: "team_a" },
       }),
-    ).toThrow(conflict);
+    ).toThrow(conflict("ingress.ownedBy"));
     expect(() =>
       parseQwpNodeClientConfig("ws::addr=localhost:9000;owned_by=team_a;", {
         ingress: { headers: { "X-QWP-Owned-By": "team_b" } },
       }),
-    ).toThrow(conflict);
+    ).toThrow(conflict("owned_by"));
+    expect(() =>
+      createQwpNodeClient("ws::addr=localhost:9000;owned_by=team_a;", {
+        cluster: { headers: { "x-qwp-owned-by": "team_b" } },
+      }),
+    ).toThrow(conflict("owned_by"));
+    expect(() =>
+      parseQwpNodeClientConfig("ws::addr=localhost:9000;owned_by=team_a;", {
+        ingress: {
+          ownedBy: "team_c",
+          headers: { "X-QWP-Owned-By": "team_b" },
+        },
+      }),
+    ).toThrow(conflict("ingress.ownedBy"));
     // Ingress headers replace the cluster's, so ingress never sends a header
     // they leave out.
     const client = createQwpNodeClient({

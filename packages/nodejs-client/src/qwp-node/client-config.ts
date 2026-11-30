@@ -553,6 +553,15 @@ export function resolveQwpNodeClientConfig(
     ...egressSession,
     ...definedOnly(egressOverrides),
   };
+  // Checked here, where the owner is still known to come from the key, so the
+  // message names it; normalizeQwpNodeClientOptions() checks a typed owner.
+  if (typedOwner === undefined) {
+    assertNoQwpOwnedByHeaderConflict(
+      configuredOwner,
+      qwpIngressHeaders({ cluster, ingress }),
+      "owned_by",
+    );
+  }
 
   return { cluster, ingress, egress, pool, lazyConnect };
 }
@@ -1141,13 +1150,10 @@ export function normalizeQwpNodeClientOptions(
     options.ingress?.ownedBy,
     "ingress.ownedBy",
   );
-  // Against the headers ingress ends up with: resolveQwpNodeClientSides()
-  // lets the ingress section's headers replace the cluster's, not merge.
   assertNoQwpOwnedByHeaderConflict(
     ownedBy,
-    options.ingress?.headers !== undefined
-      ? options.ingress.headers
-      : options.cluster?.headers,
+    qwpIngressHeaders(options),
+    "ingress.ownedBy",
   );
   if (!options.lazyConnect) return options;
   if (
@@ -1181,6 +1187,18 @@ export function normalizeQwpNodeClientOptions(
     },
     pool: { ...options.pool, queryPoolMin: 0 },
   };
+}
+
+/**
+ * The headers a pooled client's ingress ends up with: resolveQwpNodeClientSides()
+ * lets the ingress section's headers replace the cluster's, not merge.
+ */
+function qwpIngressHeaders(
+  options: Pick<QwpNodeClientOptions, "cluster" | "ingress">,
+): Readonly<Record<string, string>> | undefined {
+  return options.ingress?.headers !== undefined
+    ? options.ingress.headers
+    : options.cluster?.headers;
 }
 
 /** The sections of the pooled client's options and of its overrides. */

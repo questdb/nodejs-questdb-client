@@ -808,21 +808,34 @@ describe("QWP owned_by sender", () => {
 
   it("rejects an owner also spelled as a header when the sender is created", async () => {
     // A configuration error, like a blank owner: the lazy factories report it
-    // rather than leave it to the first connect() or flush().
-    const conflict =
-      "an X-QWP-Owned-By header cannot be combined with the 'ownedBy' option; set exactly one of them";
+    // rather than leave it to the first connect() or flush(), and name the
+    // option as the caller wrote it.
+    const conflict = (option: string) =>
+      `an X-QWP-Owned-By header cannot be combined with the '${option}' option; set exactly one of them`;
     expect(() =>
       createQwpNodeSender({
         url: "ws://127.0.0.1:1/write/v4",
         ownedBy: "team_a",
         headers: { "x-qwp-owned-by": "team_b" },
       }),
-    ).toThrow(conflict);
+    ).toThrow(conflict("ownedBy"));
+    // A connect string's options report it when they are created.
+    expect(
+      () =>
+        new SenderOptions("ws::addr=127.0.0.1:1;owned_by=team_a;", {
+          qwp: { webSocket: { headers: { "X-QWP-Owned-By": "team_b" } } },
+        }),
+    ).toThrow(conflict("owned_by"));
     await expect(
       Sender.fromConfig("ws::addr=127.0.0.1:1;owned_by=team_a;", {
-        qwp: { webSocket: { headers: { "X-QWP-Owned-By": "team_b" } } },
+        qwp: {
+          webSocket: {
+            ownedBy: "team_c",
+            headers: { "X-QWP-Owned-By": "team_b" },
+          },
+        },
       }),
-    ).rejects.toThrow(conflict);
+    ).rejects.toThrow(conflict("qwp.webSocket.ownedBy"));
     expect(
       () =>
         new Sender({
@@ -836,11 +849,11 @@ describe("QWP owned_by sender", () => {
             },
           },
         } as SenderOptions),
-    ).toThrow(conflict);
+    ).toThrow(conflict("qwp.webSocket.ownedBy"));
 
     const parsed = new SenderOptions("ws::addr=127.0.0.1:1;owned_by=team_a;");
     parsed.qwp = { webSocket: { headers: { "X-QWP-Owned-By": "team_b" } } };
-    expect(() => new Sender(parsed)).toThrow(conflict);
+    expect(() => new Sender(parsed)).toThrow(conflict("owned_by"));
 
     // The header on its own is still the caller's escape hatch.
     const sender = createQwpNodeSender({

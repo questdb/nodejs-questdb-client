@@ -42,6 +42,11 @@ function qwpConfig(options: SenderOptions): QwpNodeIngressOptions | undefined {
   const parsed = qwpConfigs.get(options);
   if (!parsed) return undefined;
   const { ownedBy, headers } = options.qwp?.webSocket ?? {};
+  // validateQwpExtraOptions() checks a typed owner against these headers. The
+  // connect string's owner is checked here, under the key the caller wrote.
+  if (ownedBy === undefined) {
+    assertNoQwpOwnedByHeaderConflict(parsed.ownedBy, headers, "owned_by");
+  }
   return {
     ...parsed,
     ownedBy: ownedBy ?? parsed.ownedBy,
@@ -153,9 +158,13 @@ function parseQwpConfig(options: SenderOptions, configString: string): void {
       log: logger,
     },
   });
-  // Validate both spellings now. Keep the string's owner in the cache so
-  // qwpConfig() can apply or remove a typed override without reparsing.
-  assertNoQwpOwnedByHeaderConflict(ownedBy ?? resolved.ownedBy, headers);
+  // The constructor's validateQwpExtraOptions() has checked a typed owner
+  // against these headers; check the string's owner now as well, under its
+  // key. Keep it in the cache so qwpConfig() can apply or remove a typed
+  // override without reparsing.
+  if (ownedBy === undefined) {
+    assertNoQwpOwnedByHeaderConflict(resolved.ownedBy, headers, "owned_by");
+  }
   const ingress =
     failoverUrls === undefined ? resolved : { ...resolved, failoverUrls };
   // These endpoints arrive after the QWP schema has finished, so they are the
@@ -647,6 +656,12 @@ export function validateQwpExtraOptions(
     "qwp.webSocket.initialConnectMode",
   );
   validateQwpOwnedBy(options.webSocket?.ownedBy, "qwp.webSocket.ownedBy");
+  // createQwpNodeSender() checks this too, but would name the option `ownedBy`.
+  assertNoQwpOwnedByHeaderConflict(
+    options.webSocket?.ownedBy,
+    options.webSocket?.headers,
+    "qwp.webSocket.ownedBy",
+  );
   // Same check the top-level logger gets, for the same reason. A QWP sender
   // contains every log call in a try/catch -- the sink is the thing that
   // failed, so there is nowhere to report its failure to -- which means a

@@ -91,18 +91,20 @@ export function validateQwpOwnedBy(
  * names, as an `X-QWP-Owned-By` entry in any letter case: depending on which
  * one won, the owner would go unconfirmed or never reach the wire. The same
  * rule as for `authorization` and an `Authorization` header. The header on its
- * own stays the caller's to send, unconfirmed.
+ * own stays the caller's to send, unconfirmed. `option` names the spelling the
+ * caller used, as for validateQwpOwnedBy().
  */
 export function assertNoQwpOwnedByHeaderConflict(
   ownedBy: string | undefined,
   headers: Readonly<Record<string, string>> | undefined,
+  option = "ownedBy",
 ): void {
   if (ownedBy === undefined || !headers) return;
   if (
     Object.keys(headers).some((name) => name.toLowerCase() === "x-qwp-owned-by")
   ) {
     throw new Error(
-      "an X-QWP-Owned-By header cannot be combined with the 'ownedBy' option; set exactly one of them",
+      `an X-QWP-Owned-By header cannot be combined with the '${option}' option; set exactly one of them`,
     );
   }
 }
