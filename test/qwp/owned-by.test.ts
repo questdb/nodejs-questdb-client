@@ -585,7 +585,7 @@ describe("QWP owned_by upgrade", () => {
   });
 
   it.each(["text/plain", "text/html"])(
-    "bounds body copies for a complete %s rejection",
+    "decodes at most 4,096 bytes of a complete %s rejection without concatenating it",
     async (contentType) => {
       // Padding puts the byte limit before the separate 256-character display limit.
       const padding = " ".repeat(4094);
@@ -601,8 +601,11 @@ describe("QWP owned_by upgrade", () => {
         expect((await upgradeFailure(url)).reason).toBe(
           plain ? "é" : undefined,
         );
-        // Slicing *after* concatenation gives the same reason, but copies the
-        // entire body (even HTML). Check only copies containing our payload.
+        // Concatenating the body and slicing it afterwards gives the same
+        // reason but copies all of it, even an HTML body that yields none. The
+        // reader takes its prefix with read(n) and concatenates nothing, so
+        // this catches only a concat that copies more than the prefix it
+        // decodes, which for HTML is nothing.
         for (const result of concat.mock.results) {
           if (result.type === "return" && result.value.includes(padding)) {
             expect(result.value.byteLength).toBeLessThanOrEqual(

@@ -1,9 +1,9 @@
 // Node.js WebSocket, UDP and store-and-forward adapter over the shared QWP
 // protocol/session APIs. The package root (index.ts) re-exports its public
-// names; connectQwpNodeIngress() is exported for the senders and tests, and
-// connectQwpNodeWebSocket() for tests only. A line comment, not a doc comment:
-// declaration bundling would attach a doc comment here to the first public
-// declaration that follows it.
+// names; connectQwpNodeIngress() and connectQwpNodeWebSocket() are exported
+// for tests only. A line comment, not a doc comment: declaration bundling
+// would attach a doc comment here to the first public declaration that
+// follows it.
 export * from "../../client-core/src/qwp";
 
 import type { Agent } from "node:http";
@@ -1003,9 +1003,11 @@ function connectQwpNodeEndpoint(
 /**
  * Opens a Node WebSocket and starts an ingress ACK/NACK session.
  *
- * @internal The session factory behind createQwpNodeSender(). The package root
- * does not export it: applications publish through a sender, as in the Java,
- * Rust and Python clients.
+ * @internal Opens the session a sender opens, for tests that drive it without
+ * a sender. createQwpNodeSender() does not call it: the sender captures
+ * `ownedBy` once, when it is created, and calls the shared implementation
+ * directly. The package root does not export it: applications publish
+ * through a sender, as in the Java, Rust and Python clients.
  */
 export async function connectQwpNodeIngress(
   options: QwpNodeIngressOptions,

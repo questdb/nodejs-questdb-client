@@ -239,7 +239,11 @@ export const QWP_RECONNECT_EVENT_KIND = {
    * because their WebSocket API hides the upgrade status.
    */
   AUTH_FAILED: "auth-failed",
-  /** An unbounded SF loop is waiting for durable-ACK-capable endpoints. */
+  /**
+   * An unbounded SF loop is waiting for durable-ACK-capable endpoints. The
+   * attempt count and elapsed time also include preceding owner gaps in the
+   * same capability-gap episode.
+   */
   DURABLE_ACK_UNAVAILABLE: "durable-ack-unavailable",
   /**
    * A missing durable ACK exhausted an orphan's capability-gap budget. The
@@ -256,7 +260,11 @@ export type QwpReconnectEventKind =
 
 export interface QwpReconnectEvent {
   readonly kind: QwpReconnectEventKind;
-  /** One-based reconnect sweep number; zero for lifecycle-only events. */
+  /**
+   * One-based reconnect sweep number; zero for lifecycle-only events. The
+   * durable-ACK events count the sweeps of the current capability-gap episode
+   * instead, owner gaps included.
+   */
   readonly attempt: number;
   readonly timestampMs: number;
   /**

@@ -639,10 +639,12 @@ spent at once, so the 16 sweeps decide). A transport outage or an all-replica wi
 orphan budget; neither transient condition can itself quarantine persisted data. The
 `durable-ack-unavailable`,
 `durable-ack-persistent-failure`, and `primary-unavailable` orphan events expose the
-distinction to operators. A `durable-ack-persistent-failure` means the final
-sweep reported a missing durable ACK; its count and elapsed time cover the whole
-capability-gap episode, including owner gaps. When an unconfirmed owner exhausts
-the budget, the drainer reports quarantine through `failed` instead.
+distinction to operators. A `durable-ack-unavailable` or
+`durable-ack-persistent-failure` event means its sweep reported a missing durable
+ACK, the latter on the sweep that exhausts the budget. The `attempt` and `episodeMs`
+of both cover the whole capability-gap episode, including owner gaps, so the first
+such event after owner gaps reports an attempt above 1. When an unconfirmed owner
+exhausts the budget, the drainer reports quarantine through `failed` instead.
 
 A foreground sender retries a symbol-dictionary catch-up entry that is too large for
 the current target forever because a larger-cap node may return. An orphan drainer

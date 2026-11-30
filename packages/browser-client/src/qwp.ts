@@ -1,9 +1,9 @@
 // Browser WebSocket and authentication adapter over the browser-safe QWP
 // protocol/session APIs. The package root (index.ts) re-exports its public
-// names; connectQwpBrowserIngress() and createQwpBrowserConnectionFactory() are
-// exported for the senders and tests, and connectQwpBrowserWebSocket() for
-// tests only. A line comment, not a doc comment: declaration bundling would
-// attach a doc comment here to the first public declaration that follows it.
+// names; connectQwpBrowserIngress(), createQwpBrowserConnectionFactory() and
+// connectQwpBrowserWebSocket() are exported for tests only. A line comment, not
+// a doc comment: declaration bundling would attach a doc comment here to the
+// first public declaration that follows it.
 export * from "../../client-core/src/qwp";
 
 import {
@@ -796,8 +796,10 @@ export function connectQwpBrowserWebSocket(
  * Creates a stateful browser ingress endpoint walker suitable for session
  * reconnects.
  *
- * @internal The connection factory behind createQwpBrowserSender(). The
- * package root does not export it.
+ * @internal Builds the connection factory a sender's session uses, for tests
+ * that drive it without a sender. createQwpBrowserSender() does not call it:
+ * the sender captures `ownedBy` once, when it is created. The package root
+ * does not export it.
  */
 export function createQwpBrowserConnectionFactory(
   options: QwpBrowserIngressConnectionOptions,
@@ -1285,9 +1287,11 @@ function connectQwpBrowserEgressEndpoint(
 /**
  * Opens a browser WebSocket and starts an ingress ACK/NACK session.
  *
- * @internal The session factory behind createQwpBrowserSender(). The package
- * root does not export it: applications publish through a sender, as in the
- * Java, Rust and Python clients.
+ * @internal Opens the session a sender opens, for tests that drive it without
+ * a sender. createQwpBrowserSender() does not call it: the sender captures
+ * `ownedBy` once, when it is created, and calls the shared implementation
+ * directly. The package root does not export it: applications publish
+ * through a sender, as in the Java, Rust and Python clients.
  */
 export async function connectQwpBrowserIngress(
   options: QwpBrowserIngressOptions,
@@ -1328,8 +1332,10 @@ export function createQwpBrowserSender(
   // The browser ingress factory never routes, so target and zone would be
   // dropped without a word; Node's createQwpNodeSender() rejects them too.
   assertNoQwpIngressRouting(options, "", "set it on the egress options");
-  // Bind the owner before the first lazy connect, not on each replay attempt.
+  // The sender connects lazily; without this a bad `auth` would surface only
+  // from the first connect() or flush().
   validateBrowserAuthOptions(options);
+  // Bind the owner before the first lazy connect, not on each replay attempt.
   const ownedBy = validateQwpOwnedBy(options.ownedBy);
   return createQwpSender(
     (signal) => openBrowserIngress(options, ownedBy, signal),
