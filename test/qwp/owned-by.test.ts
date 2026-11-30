@@ -862,32 +862,47 @@ describe("QWP owned_by sender", () => {
     }
   });
 
-  it("does not retry an unconfirmed owner at a blocking startup", async () => {
-    // A synchronous startup retries a failed connect within its budget, but
-    // not a server that does not confirm the owner: like a rejected credential,
-    // it is the caller's to see at startup. The short budget bounds a run that
-    // wrongly retries.
-    const server = await ownerServer();
-    server.echo = null;
-    const directory = await temporaryDirectory();
-    for (const storeAndForward of [undefined, { directory }]) {
-      server.requests.length = 0;
-      await expect(
-        connectQwpNodeIngress({
-          url: server.url,
-          ownedBy: OWNER,
-          storeAndForward,
-          initialConnectMode: "sync",
-          reconnect: {
-            reconnectMaxDurationMs: 1_000,
-            reconnectInitialBackoffMs: 10,
-            reconnectMaxBackoffMs: 20,
-          },
-        }),
-      ).rejects.toBeInstanceOf(QwpOwnedByMismatchError);
-      expect(server.requests, "the startup must not retry").toHaveLength(1);
-    }
-  });
+  it.each([
+    ["one endpoint", 1],
+    ["two endpoints", 2],
+  ] as const)(
+    "does not retry an unconfirmed owner at a blocking startup (%s)",
+    async (_endpoints, endpointCount) => {
+      // A synchronous startup retries a failed connect within its budget, but
+      // not servers that do not confirm the owner: like a rejected credential,
+      // it is the caller's to see at startup. With two endpoints the sweep
+      // fails as a whole, neither confirming the owner. The short budget
+      // bounds a run that wrongly retries.
+      const servers = await Promise.all(
+        Array.from({ length: endpointCount }, () => ownerServer()),
+      );
+      for (const server of servers) server.echo = null;
+      const directory = await temporaryDirectory();
+      for (const storeAndForward of [undefined, { directory }]) {
+        for (const server of servers) server.requests.length = 0;
+        await expect(
+          connectQwpNodeIngress({
+            url: servers[0].url,
+            failoverUrls:
+              endpointCount > 1
+                ? servers.slice(1).map((server) => server.url)
+                : undefined,
+            ownedBy: OWNER,
+            storeAndForward,
+            initialConnectMode: "sync",
+            reconnect: {
+              reconnectMaxDurationMs: 1_000,
+              reconnectInitialBackoffMs: 10,
+              reconnectMaxBackoffMs: 20,
+            },
+          }),
+        ).rejects.toBeInstanceOf(QwpOwnedByMismatchError);
+        for (const server of servers) {
+          expect(server.requests, "the startup must not retry").toHaveLength(1);
+        }
+      }
+    },
+  );
 
   it.each([OWNER, undefined])(
     "replays a journaled frame under its original owner (%s)",
@@ -1038,6 +1053,58 @@ describe("QWP owned_by sender", () => {
     }
     // The foreground sender's upgrade and the drainer's, in either order.
     expect(server.requests.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(server.requests.map((request) => request.ownedBy))).toEqual(
+      new Set(["team_a"]),
+    );
+  });
+
+  it("drains a pooled client's recovered slot under the pool's owner", async () => {
+    // A pooled client recovers the slots its senders left behind with a
+    // drainer of its own, which must name the pool's owner as they do. No
+    // pooled sender is open, so only the drainer connects.
+    const server = await ownerServer();
+    const root = await temporaryDirectory();
+    const slotDirectory = join(root, "default-0");
+    const payload = Uint8Array.of(9, 9);
+    server.acknowledge = false;
+    const producer = await connectQwpNodeIngress({
+      url: server.url,
+      ownedBy: "original_owner",
+      senderId: "default-0",
+      storeAndForward: { directory: root },
+    });
+    try {
+      await producer.publishFrame(payload);
+      await vi.waitFor(() => expect(server.received).toEqual([payload]));
+    } finally {
+      await producer.close();
+    }
+
+    server.requests.length = 0;
+    server.acknowledge = true;
+    const client = await connectQwpNodeClient({
+      cluster: { url: server.url },
+      ingress: Object.assign(new TeamOwner(), {
+        storeAndForward: { directory: root, orphanScanIntervalMs: 0 },
+      }),
+      pool: { senderPoolMin: 0, queryPoolMin: 0 },
+    });
+    try {
+      await vi.waitFor(
+        async () => {
+          expect(server.received).toEqual([payload, payload]);
+          expect(
+            (await readdir(slotDirectory)).filter((name) =>
+              name.endsWith(".sfa"),
+            ),
+          ).toEqual([]);
+        },
+        { timeout: 5_000 },
+      );
+    } finally {
+      await client.close();
+    }
+    expect(server.requests.length).toBeGreaterThanOrEqual(1);
     expect(new Set(server.requests.map((request) => request.ownedBy))).toEqual(
       new Set(["team_a"]),
     );

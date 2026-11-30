@@ -4919,6 +4919,85 @@ describe("QWP ingress reconnect and replay", () => {
     await session.close();
   });
 
+  it.each([
+    [
+      "owner then owner",
+      (endpoint: string): Error =>
+        new QwpOwnedByMismatchError(endpoint, "team_a", undefined),
+    ],
+    [
+      "owner then durable ACK",
+      (endpoint: string): Error => new QwpDurableAckUnavailableError(endpoint),
+    ],
+  ] as const)(
+    "treats a sweep in which every endpoint lacks a capability as one gap (%s)",
+    async (_gaps, secondGap) => {
+      // Every endpoint completed the upgrade without a capability the session
+      // asked for, so the sweep is a capability gap as a whole, named by its
+      // first endpoint: a blocking startup fails at once, and an orphan spends
+      // its shared budget on such sweeps before it quarantines the slot.
+      const sweep = (): QwpFailoverError =>
+        new QwpFailoverError([
+          {
+            endpoint: "ws://node-a/write/v4",
+            error: new QwpOwnedByMismatchError(
+              "ws://node-a/write/v4",
+              "team_a",
+              undefined,
+            ),
+          },
+          {
+            endpoint: "ws://node-b/write/v4",
+            error: secondGap("ws://node-b/write/v4"),
+          },
+        ]);
+
+      let startupCalls = 0;
+      await expect(
+        QwpIngressSession.connect(
+          async () => {
+            startupCalls++;
+            throw sweep();
+          },
+          {
+            backgroundStoreAndForward: true,
+            initialConnectMode: "sync",
+            // Room for many retries, so a retried gap would show.
+            reconnect: {
+              reconnectMaxDurationMs: 200,
+              reconnectInitialBackoffMs: 0,
+              reconnectMaxBackoffMs: 0,
+            },
+            replayStore: new TrackingReplayStore(),
+          },
+        ),
+      ).rejects.toBeInstanceOf(QwpOwnedByMismatchError);
+      expect(startupCalls).toBe(1);
+
+      let orphanCalls = 0;
+      const session = await QwpIngressSession.connect(
+        async () => {
+          orphanCalls++;
+          throw sweep();
+        },
+        {
+          backgroundStoreAndForward: true,
+          initialConnectMode: "async",
+          orphanStoreAndForward: true,
+          orphanDurableAckMismatchMaxDurationMs: 0,
+          reconnect: { reconnectInitialBackoffMs: 0, reconnectMaxBackoffMs: 0 },
+          replayStore: new TrackingReplayStore(),
+        },
+      );
+      await session.closed;
+      expect(orphanCalls).toBe(16);
+      expect(session.metrics.lastError).toBeInstanceOf(
+        QwpOwnedByPersistentFailureError,
+      );
+      await session.close();
+    },
+  );
+
   it("retries endpoint-policy failures forever after foreground SF connected once", async () => {
     const first = new FakeConnection("primary");
     const replacement = new FakeConnection("primary");
