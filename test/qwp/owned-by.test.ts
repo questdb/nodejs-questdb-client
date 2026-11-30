@@ -19,6 +19,7 @@ import {
   QWP_UPGRADE_ERROR_KIND,
   QwpByteWriter,
   QwpFailoverError,
+  type QwpNodeIngressOptions,
   QwpOwnedByMismatchError,
   QwpUpgradeError,
   Sender,
@@ -999,34 +1000,53 @@ describe("QWP owned_by sender", () => {
     }
   });
 
-  it("drains an orphan slot under the owner its adopting sender names", async () => {
-    // Leave a producer frame unacknowledged. The drainer must resend the same
-    // bytes, but its upgrade names the adopter rather than the producer.
-    const server = await ownerServer();
-    const root = await temporaryDirectory();
-    const orphanDirectory = join(root, "ghost");
-    const payload = Uint8Array.of(7, 7);
-    server.acknowledge = false;
-    const producer = await connectQwpNodeIngress({
-      url: server.url,
-      ownedBy: "original_owner",
-      senderId: "ghost",
-      storeAndForward: { directory: root },
-    });
-    try {
-      await producer.publishFrame(payload);
-      await vi.waitFor(() => expect(server.received).toEqual([payload]));
-      expect(server.requests).toEqual([
-        { path: "/write/v4", ownedBy: "original_owner" },
-      ]);
-    } finally {
-      await producer.close();
-    }
+  it.each([
+    [
+      "a session with a getter-backed owner",
+      (options: QwpNodeIngressOptions) =>
+        connectQwpNodeIngress(Object.assign(new TeamOwner(), options)),
+    ],
+    [
+      // The sender binds its owner when it is created, so the drainer that
+      // its first connect starts must not read the changed options either.
+      "a sender whose options changed after it was created",
+      async (options: QwpNodeIngressOptions) => {
+        const settings = { ...options, ownedBy: "team_a" };
+        const sender = createQwpNodeSender(settings);
+        settings.ownedBy = "changed_before_connect";
+        await sender.connect();
+        return sender;
+      },
+    ],
+  ] as const)(
+    "drains an orphan slot under the owner its adopting sender names (%s)",
+    async (_adopter, adopt) => {
+      // Leave a producer frame unacknowledged. The drainer must resend the
+      // same bytes, but its upgrade names the adopter rather than the producer.
+      const server = await ownerServer();
+      const root = await temporaryDirectory();
+      const orphanDirectory = join(root, "ghost");
+      const payload = Uint8Array.of(7, 7);
+      server.acknowledge = false;
+      const producer = await connectQwpNodeIngress({
+        url: server.url,
+        ownedBy: "original_owner",
+        senderId: "ghost",
+        storeAndForward: { directory: root },
+      });
+      try {
+        await producer.publishFrame(payload);
+        await vi.waitFor(() => expect(server.received).toEqual([payload]));
+        expect(server.requests).toEqual([
+          { path: "/write/v4", ownedBy: "original_owner" },
+        ]);
+      } finally {
+        await producer.close();
+      }
 
-    server.requests.length = 0;
-    server.acknowledge = true;
-    const session = await connectQwpNodeIngress(
-      Object.assign(new TeamOwner(), {
+      server.requests.length = 0;
+      server.acknowledge = true;
+      const adopter = await adopt({
         url: server.url,
         senderId: "primary",
         storeAndForward: {
@@ -1034,29 +1054,29 @@ describe("QWP owned_by sender", () => {
           drainOrphans: true,
           orphanScanIntervalMs: 0,
         },
-      }),
-    );
-    try {
-      await vi.waitFor(
-        async () => {
-          expect(server.received).toEqual([payload, payload]);
-          expect(
-            (await readdir(orphanDirectory)).filter((name) =>
-              name.endsWith(".sfa"),
-            ),
-          ).toEqual([]);
-        },
-        { timeout: 5_000 },
-      );
-    } finally {
-      await session.close();
-    }
-    // The foreground sender's upgrade and the drainer's, in either order.
-    expect(server.requests.length).toBeGreaterThanOrEqual(2);
-    expect(new Set(server.requests.map((request) => request.ownedBy))).toEqual(
-      new Set(["team_a"]),
-    );
-  });
+      });
+      try {
+        await vi.waitFor(
+          async () => {
+            expect(server.received).toEqual([payload, payload]);
+            expect(
+              (await readdir(orphanDirectory)).filter((name) =>
+                name.endsWith(".sfa"),
+              ),
+            ).toEqual([]);
+          },
+          { timeout: 5_000 },
+        );
+      } finally {
+        await adopter.close();
+      }
+      // The foreground sender's upgrade and the drainer's, in either order.
+      expect(server.requests.length).toBeGreaterThanOrEqual(2);
+      expect(
+        new Set(server.requests.map((request) => request.ownedBy)),
+      ).toEqual(new Set(["team_a"]));
+    },
+  );
 
   it("drains a pooled client's recovered slot under the pool's owner", async () => {
     // A pooled client recovers the slots its senders left behind with a
