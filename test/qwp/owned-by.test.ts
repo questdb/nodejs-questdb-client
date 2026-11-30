@@ -53,8 +53,16 @@ function unconfirmedOwnerMessage(url: string, echo: string): string {
   return `QWP server did not confirm owned_by, so it cannot set the owner of the tables and columns it auto-creates [url=${url}, owned_by=${OWNER}, echoed=${echo}]`;
 }
 
+// A structurally valid ingress option whose value is not an enumerable field.
+class TeamOwner {
+  get ownedBy(): string {
+    return "team_a";
+  }
+}
+
 interface UpgradeRequest {
   readonly path: string;
+  readonly authorization?: string;
   /** The `X-QWP-Owned-By` value, or undefined when the request had none. */
   readonly ownedBy?: string;
 }
@@ -98,6 +106,7 @@ async function ownerServer(): Promise<OwnerServer> {
     verifyClient: (info, done) => {
       requests.push({
         path: info.req.url ?? "",
+        authorization: info.req.headers.authorization,
         ownedBy: info.req.headers["x-qwp-owned-by"] as string | undefined,
       });
       const reject = server.reject;
@@ -532,6 +541,35 @@ describe("QWP owned_by upgrade", () => {
     ).toBeUndefined();
   });
 
+  it.each([
+    ['text/plain; CHARSET="iso-8859-1"', "café"],
+    ["text/plain; charset=unknown-charset", undefined],
+    ["text/plain; charset=utf-8", undefined],
+  ] as const)(
+    "decodes the refusal according to %s",
+    async (contentType, reason) => {
+      const url = await rawUpgradeServer(
+        rejection("403 Forbidden", Buffer.from("café", "latin1"), {
+          contentType,
+        }),
+      );
+      const error = await upgradeFailure(url);
+      expect(error.statusCode).toBe(403);
+      expect(error.kind).toBe(QWP_UPGRADE_ERROR_KIND.AUTHENTICATION);
+      expect(error.reason).toBe(reason);
+      expect(error.message).toBe(
+        `QWP WebSocket upgrade rejected with HTTP 403 Forbidden${reason ? ` [reason=${reason}]` : ""}`,
+      );
+    },
+  );
+
+  it("keeps complete characters when the byte limit cuts a multibyte refusal", async () => {
+    const url = await rawUpgradeServer(
+      rejection("403 Forbidden", `${" ".repeat(4093)}noé`),
+    );
+    expect((await upgradeFailure(url)).reason).toBe("no");
+  });
+
   it("omits the reason for a content-coded rejection", async () => {
     const status = "503 Service Unavailable";
     const url = await rawUpgradeServer(
@@ -652,6 +690,33 @@ describe("QWP owned_by sender", () => {
     ]);
   });
 
+  it("keeps each endpoint paired with its headers when extra options are reused", async () => {
+    const first = await ownerServer();
+    const second = await ownerServer();
+    const webSocket = { headers: { Authorization: "Bearer first" } };
+    const configure = (server: OwnerServer) =>
+      Sender.fromConfig(`ws::addr=${new URL(server.url).host};`, {
+        qwp: { webSocket },
+      });
+    // Neither Sender has finished construction yet. Replacing the header map
+    // or editing its entries must not change what the first parse captured.
+    const a = configure(first);
+    webSocket.headers.Authorization = "Bearer edited";
+    webSocket.headers = { Authorization: "Bearer second" };
+    const senders = await Promise.all([a, configure(second)]);
+    try {
+      await Promise.all(senders.map((sender) => sender.connect()));
+      expect(first.requests.map((r) => r.authorization)).toEqual([
+        "Bearer first",
+      ]);
+      expect(second.requests.map((r) => r.authorization)).toEqual([
+        "Bearer second",
+      ]);
+    } finally {
+      await Promise.all(senders.map((sender) => sender.close()));
+    }
+  });
+
   it.each([
     ["", undefined, OWNER, OWNER_ENCODED],
     ["owned_by=from_string;", undefined, OWNER, OWNER_ENCODED],
@@ -765,6 +830,42 @@ describe("QWP owned_by sender", () => {
     }
   });
 
+  it.each([OWNER, undefined])(
+    "replays a journaled frame under its original owner (%s)",
+    async (ownedBy) => {
+      const server = await ownerServer();
+      server.acknowledge = false;
+      const options = {
+        url: server.url,
+        ownedBy,
+        storeAndForward: { directory: await temporaryDirectory() },
+        reconnect: { reconnectInitialBackoffMs: 10, reconnectMaxBackoffMs: 20 },
+      };
+      const sender = createQwpNodeSender(options);
+      // Creation is lazy: even the first upgrade must use the sender's owner.
+      options.ownedBy = "changed_before_connect";
+      try {
+        await sender.table("trades").intColumn("price", 1).atNow();
+        await sender.flush();
+        await vi.waitFor(() => expect(server.received).toHaveLength(1));
+        options.ownedBy = "another_team";
+        server.acknowledge = true;
+        server.terminateConnections();
+        await vi.waitFor(() => expect(server.received).toHaveLength(2), {
+          timeout: 5_000,
+        });
+        expect(server.received[1]).toEqual(server.received[0]);
+        const expected = ownedBy === undefined ? undefined : OWNER_ENCODED;
+        expect(server.requests.map((r) => r.ownedBy)).toEqual([
+          expected,
+          expected,
+        ]);
+      } finally {
+        await sender.close();
+      }
+    },
+  );
+
   it("names the owner again on every reconnect", async () => {
     // The owner travels in every upgrade, not only in the first one, so the
     // tables auto-created over a re-established connection get it too.
@@ -850,16 +951,17 @@ describe("QWP owned_by sender", () => {
 
     server.requests.length = 0;
     server.acknowledge = true;
-    const session = await connectQwpNodeIngress({
-      url: server.url,
-      ownedBy: "team_a",
-      senderId: "primary",
-      storeAndForward: {
-        directory: root,
-        drainOrphans: true,
-        orphanScanIntervalMs: 0,
-      },
-    });
+    const session = await connectQwpNodeIngress(
+      Object.assign(new TeamOwner(), {
+        url: server.url,
+        senderId: "primary",
+        storeAndForward: {
+          directory: root,
+          drainOrphans: true,
+          orphanScanIntervalMs: 0,
+        },
+      }),
+    );
     try {
       await vi.waitFor(
         async () => {
@@ -882,12 +984,48 @@ describe("QWP owned_by sender", () => {
     );
   });
 
+  it.each([false, true])(
+    "keeps a getter-backed owner on pooled ingress (lazyConnect=%s)",
+    async (lazyConnect) => {
+      const server = await ownerServer();
+      const client = await connectQwpNodeClient({
+        cluster: { url: server.url },
+        ingress: new TeamOwner(),
+        pool: { senderPoolMin: 1, queryPoolMin: 0 },
+        lazyConnect,
+      });
+      try {
+        await vi.waitFor(() => expect(server.requests).toHaveLength(1));
+        expect(server.requests[0].ownedBy).toBe("team_a");
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
+  it("honors a getter-backed owner on a programmatic Sender", async () => {
+    const server = await ownerServer();
+    const sender = new Sender({
+      protocol: "ws",
+      host: "127.0.0.1",
+      port: Number(new URL(server.url).port),
+      qwp: { webSocket: new TeamOwner() },
+    } as SenderOptions);
+    try {
+      await sender.connect();
+      expect(server.requests[0].ownedBy).toBe("team_a");
+    } finally {
+      await sender.close();
+    }
+  });
+
   it("never names an owner on a query session", async () => {
     // A query session creates nothing, so a pooled client that names an owner
     // for its senders sends none on /read/v1.
     const server = await ownerServer();
     const client = await connectQwpNodeClient(
-      `ws::addr=127.0.0.1:${new URL(server.url).port};owned_by=team_a;sender_pool_min=1;query_pool_min=1;`,
+      `ws::addr=127.0.0.1:${new URL(server.url).port};owned_by=from_string;sender_pool_min=1;query_pool_min=1;`,
+      { ingress: new TeamOwner() },
     );
     await client.close();
     expect(

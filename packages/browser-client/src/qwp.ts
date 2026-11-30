@@ -783,12 +783,12 @@ export function connectQwpBrowserWebSocket(
   options: QwpBrowserIngressConnectionOptions,
 ): Promise<QwpBinaryConnection> {
   validateBrowserAuthOptions(options);
-  validateQwpOwnedBy(options.ownedBy);
+  const ownedBy = validateQwpOwnedBy(options.ownedBy);
   return createQwpFailoverConnectionFactory(
     options.url,
     options.failoverUrls,
     (endpoint, signal) =>
-      connectQwpBrowserRawEndpoint(options, endpoint, signal),
+      connectQwpBrowserRawEndpoint(options, endpoint, ownedBy, signal),
   )();
 }
 
@@ -802,13 +802,20 @@ export function connectQwpBrowserWebSocket(
 export function createQwpBrowserConnectionFactory(
   options: QwpBrowserIngressConnectionOptions,
 ): QwpConnectionFactory {
+  return browserIngressFactory(options, options.ownedBy);
+}
+
+function browserIngressFactory(
+  options: QwpBrowserIngressConnectionOptions,
+  owner: string | undefined,
+): QwpConnectionFactory {
   validateBrowserAuthOptions(options);
-  validateQwpOwnedBy(options.ownedBy);
+  const ownedBy = validateQwpOwnedBy(owner);
   return createQwpFailoverConnectionFactory(
     options.url,
     options.failoverUrls,
     (endpoint, signal) =>
-      connectQwpBrowserIngressEndpoint(options, endpoint, signal),
+      connectQwpBrowserIngressEndpoint(options, endpoint, ownedBy, signal),
   );
 }
 
@@ -972,17 +979,9 @@ function browserNegotiationUrl(
  * `X-QWP-Owned-By` header, which no browser upgrade can.
  */
 function browserOwnedByUrl(
-  options: QwpBrowserIngressConnectionOptions,
   endpoint: string | URL,
+  ownedBy: string | undefined,
 ): string | URL {
-  let ownedBy: string | undefined;
-  try {
-    ownedBy = validateQwpOwnedBy(options.ownedBy);
-  } catch (error) {
-    // Inside the per-attempt connection callback, where a retry cannot fix an
-    // option.
-    throw qwpNonRetryable(error as TypeError);
-  }
   return ownedBy === undefined
     ? endpoint
     : browserNegotiationUrl(endpoint, QWP_OWNED_BY_PARAM, ownedBy);
@@ -1034,6 +1033,7 @@ function closeFailedIngressNegotiation(connection: QwpBinaryConnection): void {
 function connectQwpBrowserRawEndpoint(
   options: QwpBrowserIngressConnectionOptions,
   endpoint: string | URL,
+  ownedBy: string | undefined,
   signal?: AbortSignal,
 ): Promise<QwpBinaryConnection> {
   // Durable raw ingress needs both browser-visible negotiation signals: the
@@ -1045,7 +1045,7 @@ function connectQwpBrowserRawEndpoint(
   // callback rejected an unusable option only after a WebSocket had been
   // opened for it.
   const negotiationTimeoutMs = ingressNegotiationTimeoutMs(options);
-  const ownedByEndpoint = browserOwnedByUrl(options, endpoint);
+  const ownedByEndpoint = browserOwnedByUrl(endpoint, ownedBy);
   const requestEndpoint = requestDurableAck
     ? browserNegotiationUrl(ownedByEndpoint, QWP_BROWSER_HANDSHAKE_PARAM, "v1")
     : ownedByEndpoint;
@@ -1209,6 +1209,7 @@ function ingressNegotiationTimeoutMs(
 async function connectQwpBrowserIngressEndpoint(
   options: QwpBrowserIngressConnectionOptions,
   endpoint: string | URL,
+  ownedBy: string | undefined,
   signal?: AbortSignal,
 ): Promise<QwpBinaryConnection> {
   const timeoutMs = ingressNegotiationTimeoutMs(options);
@@ -1216,7 +1217,7 @@ async function connectQwpBrowserIngressEndpoint(
     options,
     endpoint,
     browserNegotiationUrl(
-      browserOwnedByUrl(options, endpoint),
+      browserOwnedByUrl(endpoint, ownedBy),
       QWP_BROWSER_HANDSHAKE_PARAM,
       "v1",
     ),
@@ -1293,6 +1294,14 @@ export async function connectQwpBrowserIngress(
   /** Cancels a first connect still negotiating; see QwpIngressSession.connect. */
   signal?: AbortSignal,
 ): Promise<QwpIngressSession> {
+  return openBrowserIngress(options, options.ownedBy, signal);
+}
+
+async function openBrowserIngress(
+  options: QwpBrowserIngressOptions,
+  ownedBy: string | undefined,
+  signal?: AbortSignal,
+): Promise<QwpIngressSession> {
   const effectiveSessionOptions: QwpIngressSessionOptions = {
     ...options,
     // Without requestDurableAck the keepalive is ignored, as in the Java and
@@ -1303,7 +1312,7 @@ export async function connectQwpBrowserIngress(
     ),
   };
   return QwpIngressSession.connect(
-    createQwpBrowserConnectionFactory(options),
+    browserIngressFactory(options, ownedBy),
     effectiveSessionOptions,
     signal,
   );
@@ -1319,12 +1328,11 @@ export function createQwpBrowserSender(
   // The browser ingress factory never routes, so target and zone would be
   // dropped without a word; Node's createQwpNodeSender() rejects them too.
   assertNoQwpIngressRouting(options, "", "set it on the egress options");
-  // The sender connects lazily; without this a bad `auth` or `ownedBy` would
-  // surface only from the first connect() or flush().
+  // Bind the owner before the first lazy connect, not on each replay attempt.
   validateBrowserAuthOptions(options);
-  validateQwpOwnedBy(options.ownedBy);
+  const ownedBy = validateQwpOwnedBy(options.ownedBy);
   return createQwpSender(
-    (signal) => connectQwpBrowserIngress(options, signal),
+    (signal) => openBrowserIngress(options, ownedBy, signal),
     options,
   );
 }
@@ -1426,6 +1434,7 @@ function resolveQwpBrowserClientOptions(
   const ingress: QwpBrowserIngressOptions = {
     ...shared,
     ...options.ingress,
+    ownedBy: options.ingress?.ownedBy,
     url: browserClusterEndpoint(url, "write/v4"),
     failoverUrls: failoverUrls?.map((endpoint) =>
       browserClusterEndpoint(endpoint, "write/v4"),

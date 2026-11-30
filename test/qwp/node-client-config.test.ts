@@ -1245,9 +1245,17 @@ describe("QWP unified Node client configuration", () => {
       }).ingress.ownedBy,
     ).toBe("team_b");
 
-    // The key, taken verbatim, must still name an owner.
+    expect(
+      parseQwpNodeClientConfig("ws::addr=localhost:9000;owned_by=team_a;", {
+        ingress: { ownedBy: undefined },
+      }).ingress.ownedBy,
+    ).toBe("team_a");
+
+    // The key, taken verbatim, must still name an owner, even with an override.
     expect(() =>
-      parseQwpNodeClientConfig("ws::addr=localhost:9000;owned_by=  ;"),
+      parseQwpNodeClientConfig("ws::addr=localhost:9000;owned_by=  ;", {
+        ingress: { ownedBy: "team_b" },
+      }),
     ).toThrow("owned_by must not be empty or blank");
     expect(() =>
       parseQwpNodeClientConfig("ws::addr=localhost:9000;owned_by=;"),

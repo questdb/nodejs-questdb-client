@@ -3581,7 +3581,38 @@ describe("QWP browser owned_by", () => {
     expect(rawIngress.searchParams.has("qwp_browser_handshake")).toBe(false);
   });
 
-  it("names no owner on a query session or a REST bootstrap", async () => {
+  it("keeps a browser sender's owner through lazy connect and reconnect", async () => {
+    const owners: (string | null)[] = [];
+    const sockets: FakeWebSocket[] = [];
+    const options = {
+      url: "wss://questdb.example/write/v4",
+      ownedBy: owner,
+      reconnect: { reconnectInitialBackoffMs: 1, reconnectMaxBackoffMs: 1 },
+      webSocketFactory: (url: string | URL, protocols?: string | string[]) => {
+        owners.push(new URL(url).searchParams.get("qwp_owned_by"));
+        const socket = questDbBrowserSocket(url, protocols);
+        sockets.push(socket);
+        return asQwpSocket(socket);
+      },
+    };
+    const sender = createQwpBrowserSender(options);
+    try {
+      options.ownedBy = "changed_before_connect";
+      await sender.connect();
+      options.ownedBy = "changed_before_reconnect";
+      sockets[0].close(1006, "dropped");
+      await vi.waitFor(() => expect(owners).toEqual([owner, owner]));
+    } finally {
+      await sender.close();
+    }
+  });
+
+  it("sends a getter-backed owner on ingress but not on queries or REST bootstrap", async () => {
+    class Ingress {
+      get ownedBy(): string {
+        return "team_a";
+      }
+    }
     const urls: string[] = [];
     const client = await connectQwpBrowserClient({
       cluster: {
@@ -3598,7 +3629,7 @@ describe("QWP browser owned_by", () => {
           return asQwpSocket(questDbBrowserSocket(url, protocols));
         },
       },
-      ingress: { ownedBy: "team_a" },
+      ingress: new Ingress(),
       pool: { senderPoolMin: 1, queryPoolMin: 1 },
     });
     await client.close();

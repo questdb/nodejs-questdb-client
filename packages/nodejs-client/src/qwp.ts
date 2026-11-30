@@ -11,6 +11,7 @@ import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
 import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { MIMEType } from "node:util";
 import WebSocket from "ws";
 import { log } from "./logging";
 import { validateQwpWebSocketAgent } from "./qwp-node/websocket-agent";
@@ -199,9 +200,9 @@ export interface QwpNodeUpgradeRejection {
   statusMessage?: string;
   headers: IncomingHttpHeaders;
   /**
-   * The UTF-8 text of an uncompressed `text/plain` rejection. The default
-   * transport reads at most the first 4,096 bytes and only if the whole body
-   * arrived with the headers.
+   * The decoded text of an uncompressed `text/plain` rejection. The default
+   * transport reads at most the first 4,096 bytes, only if the whole body
+   * arrived with the headers, using the declared charset or UTF-8 by default.
    */
   body?: string;
 }
@@ -252,16 +253,18 @@ function classifyUpgradeRejection(
   );
 }
 
-function isPlainTextRejection(headers: IncomingHttpHeaders): boolean {
+function rejectionCharset(headers: IncomingHttpHeaders): string | undefined {
   const encoding = headerValue(headers, "content-encoding")?.toLowerCase();
-  const mediaType = headerValue(headers, "content-type")
-    ?.split(";", 1)[0]
-    .trim()
-    .toLowerCase();
-  return (
-    mediaType === "text/plain" &&
-    (encoding === undefined || encoding === "identity")
-  );
+  const type = headerValue(headers, "content-type");
+  if (!type || (encoding !== undefined && encoding !== "identity")) return;
+  try {
+    const mediaType = new MIMEType(type);
+    if (mediaType.essence === "text/plain") {
+      return mediaType.params.get("charset") ?? "utf-8";
+    }
+  } catch {
+    // A malformed Content-Type says nothing about the HTTP status.
+  }
 }
 
 function rejectionReason(
@@ -269,7 +272,7 @@ function rejectionReason(
 ): string | undefined {
   if (
     rejection.body === undefined ||
-    !isPlainTextRejection(rejection.headers)
+    rejectionCharset(rejection.headers) === undefined
   ) {
     return undefined;
   }
@@ -278,7 +281,7 @@ function rejectionReason(
 }
 
 /**
- * Hands over the body of a rejected upgrade as UTF-8 text, when all of it
+ * Hands over the decoded text of a rejected upgrade, when all of it
  * arrived together with the headers -- QuestDB writes a refusal's reason in
  * the same packet -- and undefined otherwise. Best effort, as in the Java
  * client: it waits for no further bytes, so a body still in flight, or one
@@ -291,7 +294,8 @@ function readRejectedUpgradeBody(
 ): void {
   // A connection dropped mid-body is still an HTTP rejection.
   response.on("error", () => undefined);
-  if (!isPlainTextRejection(response.headers)) {
+  const charset = rejectionCharset(response.headers);
+  if (charset === undefined) {
     response.resume();
     done(undefined);
     return;
@@ -304,10 +308,23 @@ function readRejectedUpgradeBody(
       response.readableLength,
       MAX_REJECTED_UPGRADE_BODY_BYTES,
     );
+    const truncated = length < response.readableLength;
     const prefix: Buffer | null =
       response.complete && length > 0 ? response.read(length) : null;
     response.resume();
-    done(prefix?.toString("utf8"));
+    let body: string | undefined;
+    if (prefix) {
+      try {
+        // Streaming drops a partial final character at the byte limit. A bad
+        // sequence inside the prefix or an unknown charset means no reason.
+        body = new TextDecoder(charset, { fatal: true }).decode(prefix, {
+          stream: truncated,
+        });
+      } catch {
+        // Keep the status and retry classification, not corrupted text.
+      }
+    }
+    done(body);
   });
 }
 
@@ -680,13 +697,14 @@ export function connectQwpNodeWebSocket(
   options: QwpNodeWebSocketOptions &
     Pick<QwpNodeIngressOptions, "requestDurableAck" | "ownedBy">,
 ): Promise<QwpBinaryConnection> {
-  return createQwpNodeConnectionFactory(options)();
+  return createQwpNodeConnectionFactory(options, options.ownedBy)();
 }
 
 /** Creates a stateful Node endpoint walker suitable for session reconnects. */
 function createQwpNodeConnectionFactory(
   options: QwpNodeWebSocketOptions &
-    Pick<QwpNodeIngressOptions, "requestDurableAck" | "ownedBy">,
+    Pick<QwpNodeIngressOptions, "requestDurableAck">,
+  ownedBy: string | undefined,
   healthTracker?: QwpFailoverHealthTracker,
   resetClassificationsAfterExhaustion = true,
 ): QwpConnectionFactory {
@@ -699,7 +717,7 @@ function createQwpNodeConnectionFactory(
         endpoint,
         signal,
         options.requestDurableAck === true,
-        options.ownedBy,
+        ownedBy,
       ),
     {
       // No target or zone. Only the primary accepts a write upgrade: a
@@ -994,7 +1012,7 @@ export async function connectQwpNodeIngress(
   /** Cancels a first connect still negotiating; see QwpIngressSession.connect. */
   signal?: AbortSignal,
 ): Promise<QwpIngressSession> {
-  return connectQwpNodeIngressInternal(options, true, undefined, signal);
+  return connectQwpNodeIngressInternal(options, options.ownedBy, signal);
 }
 
 /** Ingress options plus the session handoffs only this adapter sets. */
@@ -1003,9 +1021,9 @@ type QwpNodeIngressInternalOptions = QwpNodeIngressOptions &
 
 async function connectQwpNodeIngressInternal(
   options: QwpNodeIngressInternalOptions,
-  startOrphanDrainer: boolean,
-  sharedHealthTracker?: QwpFailoverHealthTracker,
+  ownedBy: string | undefined,
   signal?: AbortSignal,
+  sharedHealthTracker?: QwpFailoverHealthTracker,
 ): Promise<QwpIngressSession> {
   // Resolved first, so a malformed keepalive is rejected before any journal
   // work. Without requestDurableAck it is ignored, as in the Java and Rust
@@ -1018,7 +1036,8 @@ async function connectQwpNodeIngressInternal(
     sharedHealthTracker ??
     createQwpFailoverHealthTracker(options.url, options.failoverUrls);
   const storeAndForward = resolveNodeStoreAndForwardOptions(options);
-  if (storeAndForward && options.orphanStoreAndForward !== true) {
+  const foreground = options.orphanStoreAndForward !== true;
+  if (storeAndForward && foreground) {
     await warnAboutUnreachableJournal(
       storeAndForwardRoot(options.storeAndForward!),
       storeAndForward.directory,
@@ -1077,16 +1096,17 @@ async function connectQwpNodeIngressInternal(
     priorSenderErrorDeliveries: () => recoveryDeliveries.count,
   };
   const orphanDrainer =
-    startOrphanDrainer && storeAndForward?.drainOrphans === true
+    foreground && storeAndForward?.drainOrphans === true
       ? createStandaloneOrphanDrainer(
-          { ...options, storeAndForward },
+          { ...options, ownedBy, storeAndForward },
           healthTracker,
         )
       : undefined;
   const connectionFactory = createQwpNodeConnectionFactory(
     options,
+    ownedBy,
     healthTracker,
-    startOrphanDrainer,
+    foreground,
   );
   let session: QwpIngressSession;
   try {
@@ -1098,7 +1118,7 @@ async function connectQwpNodeIngressInternal(
   } catch (error) {
     if (
       !storeAndForward ||
-      options.orphanStoreAndForward === true ||
+      !foreground ||
       !isQuarantinableReplayRecoveryError(error)
     ) {
       throw error;
@@ -1239,10 +1259,12 @@ export function createQwpNodeSender(options: QwpNodeIngressOptions): QwpSender {
   // belongs with the other construction-time rejections.
   assertUniformQwpEndpointScheme(options.url, options.failoverUrls);
   assertNoQwpIngressRouting(options, "", "set it on the egress options");
-  validateQwpOwnedBy(options.ownedBy);
-  assertNoQwpOwnedByHeaderConflict(options.ownedBy, options.headers);
+  // Journaled frames carry no owner. Bind it here, including an absent owner,
+  // so lazy startup, foreground replay and orphan adoption all use the same one.
+  const ownedBy = validateQwpOwnedBy(options.ownedBy);
+  assertNoQwpOwnedByHeaderConflict(ownedBy, options.headers);
   return createQwpSender(
-    (signal) => connectQwpNodeIngress(options, signal),
+    (signal) => connectQwpNodeIngressInternal(options, ownedBy, signal),
     options,
   );
 }
@@ -1555,7 +1577,8 @@ function createNodeOrphanDrainer(
             drainOrphans: false,
           },
         },
-        false,
+        options.ownedBy,
+        undefined,
         healthTracker,
       ),
   });

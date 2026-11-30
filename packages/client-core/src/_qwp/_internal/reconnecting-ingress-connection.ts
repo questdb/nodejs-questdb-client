@@ -217,15 +217,21 @@ class QwpEndpointReplayCapError extends RangeError {
   }
 }
 
+function orphanCapabilityGapMessage(
+  attempts: number,
+  episodeMs: number,
+  cause: Error,
+): string {
+  return `QWP orphan replay capability gap persisted [attempts=${attempts}/${MAX_ORPHAN_CAPABILITY_GAP_ATTEMPTS}, episodeMs=${episodeMs}]; final sweep: ${cause.message}`;
+}
+
 export class QwpDurableAckPersistentFailureError extends Error {
   constructor(
     readonly attempts: number,
     readonly episodeMs: number,
     readonly cause: QwpDurableAckUnavailableError,
   ) {
-    super(
-      `QWP durable ACK remained unavailable for an orphan replay slot [attempts=${attempts}/${MAX_ORPHAN_CAPABILITY_GAP_ATTEMPTS}, episodeMs=${episodeMs}]: ${cause.message}`,
-    );
+    super(orphanCapabilityGapMessage(attempts, episodeMs, cause));
     this.name = "QwpDurableAckPersistentFailureError";
   }
 }
@@ -242,9 +248,7 @@ export class QwpOwnedByPersistentFailureError extends Error {
     readonly episodeMs: number,
     readonly cause: QwpOwnedByMismatchError,
   ) {
-    super(
-      `QWP owned_by remained unconfirmed for an orphan replay slot [attempts=${attempts}/${MAX_ORPHAN_CAPABILITY_GAP_ATTEMPTS}, episodeMs=${episodeMs}]: ${cause.message}`,
-    );
+    super(orphanCapabilityGapMessage(attempts, episodeMs, cause));
     this.name = "QwpOwnedByPersistentFailureError";
   }
 }

@@ -42,7 +42,11 @@ function qwpConfig(options: SenderOptions): QwpNodeIngressOptions | undefined {
   const parsed = qwpConfigs.get(options);
   if (!parsed) return undefined;
   const { ownedBy, headers } = options.qwp?.webSocket ?? {};
-  return { ...parsed, ownedBy: ownedBy ?? parsed.ownedBy, headers };
+  return {
+    ...parsed,
+    ownedBy: ownedBy ?? parsed.ownedBy,
+    headers: headers && { ...headers },
+  };
 }
 
 /**
@@ -100,23 +104,31 @@ export function selectQwpSchemeAgent(
   return undefined;
 }
 
-function resolveQwpConfig(
-  options: SenderOptions,
-  configString: string,
-): QwpNodeIngressOptions {
+function parseQwpConfig(options: SenderOptions, configString: string): void {
   // qwp.webSocket is a Sender's whole typed ingress section. The agent and the
   // authorization are cluster settings the resolver checks against the
   // string's own TLS and credential keys, and failoverUrls replaces the
   // endpoints `addr` resolved to, so those three are routed apart.
+  const webSocket = options.qwp?.webSocket;
   const {
     agent: configuredAgent,
     authorization,
     failoverUrls,
     ownedBy,
-    headers,
+    headers: inputHeaders,
     ...ingressOverrides
-  } = options.qwp?.webSocket ?? {};
-  const logger = options.log ?? options.qwp?.webSocket?.log ?? log;
+  } = webSocket ?? {};
+  const logger = options.log ?? webSocket?.log ?? log;
+  const headers = inputHeaders && { ...inputHeaders };
+  // SenderOptions remains editable until a Sender takes it. Give this parse
+  // its own override and header map: the caller can reuse theirs immediately
+  // with credentials for a different endpoint, even before the first connect.
+  if (options.qwp) {
+    options.qwp = {
+      ...options.qwp,
+      webSocket: webSocket && { ...webSocket, ownedBy, headers },
+    };
+  }
   // A Sender is ingress-only, so the egress and pool sections this string may
   // configure have nothing to act on. One connect string is meant to serve both
   // entry points, so this is not an error -- but it was applied to nothing
@@ -152,7 +164,7 @@ function resolveQwpConfig(
   // socket; the failover factory enforces the same rule, but reporting it here
   // names the option while the sender is still being built.
   assertUniformQwpEndpointScheme(ingress.url, ingress.failoverUrls);
-  return ingress;
+  qwpConfigs.set(options, ingress);
 }
 
 const HTTP_PORT = 9000;
@@ -458,7 +470,7 @@ class SenderOptions {
     if (connectString !== undefined) {
       // Resolve now rather than at Sender construction so a bad key still
       // fails here, where every other connect-string error is raised.
-      qwpConfigs.set(this, resolveQwpConfig(this, connectString));
+      parseQwpConfig(this, connectString);
     }
   }
 

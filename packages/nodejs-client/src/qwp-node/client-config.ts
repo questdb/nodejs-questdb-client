@@ -353,6 +353,7 @@ export function resolveQwpNodeClientConfig(
   const {
     storeAndForward: typedStoreAndForward,
     reconnect: typedIngressReconnect,
+    ownedBy: typedOwner,
     ...ingressOverrides
   } = extraOptions.ingress ?? {};
   const { reconnect: typedEgressReconnect, ...egressOverrides } =
@@ -512,6 +513,8 @@ export function resolveQwpNodeClientConfig(
     "replica",
   ] as const) as QwpTarget | undefined;
   const zone = value("zone");
+  // Validate the key even when a typed owner overrides it.
+  const configuredOwner = validateQwpOwnedBy(value("owned_by"), "owned_by");
   const ingress: NonNullable<QwpNodeClientOptions["ingress"]> = {
     // The keepalive does not request durable ACKs: it is carried as set and
     // ignored without them, as in the Java and Rust clients.
@@ -521,7 +524,7 @@ export function resolveQwpNodeClientConfig(
     ),
     // Ingress only, as in the Java client: a query session creates nothing,
     // and /read/v1 is never asked to name an owner.
-    ownedBy: validateQwpOwnedBy(value("owned_by"), "owned_by"),
+    ownedBy: typedOwner === undefined ? configuredOwner : typedOwner,
     storeAndForward,
     senderId: validateSenderId(value("sender_id") ?? QWP_DEFAULT_SENDER_ID),
     ...buffering,
@@ -1134,11 +1137,14 @@ export function normalizeQwpNodeClientOptions(
   );
   // Checked here, as the mode above is, so a pooled client reports it when it
   // is created rather than at its first sender's connect.
-  validateQwpOwnedBy(options.ingress?.ownedBy, "ingress.ownedBy");
+  const ownedBy = validateQwpOwnedBy(
+    options.ingress?.ownedBy,
+    "ingress.ownedBy",
+  );
   // Against the headers ingress ends up with: resolveQwpNodeClientSides()
   // lets the ingress section's headers replace the cluster's, not merge.
   assertNoQwpOwnedByHeaderConflict(
-    options.ingress?.ownedBy,
+    ownedBy,
     options.ingress?.headers !== undefined
       ? options.ingress.headers
       : options.cluster?.headers,
@@ -1170,6 +1176,7 @@ export function normalizeQwpNodeClientOptions(
     // store-and-forward journal; see QwpIngressSession.connect().
     ingress: {
       ...options.ingress,
+      ownedBy,
       initialConnectMode: QWP_INITIAL_CONNECT_MODE.ASYNC,
     },
     pool: { ...options.pool, queryPoolMin: 0 },
@@ -1225,6 +1232,8 @@ export function resolveQwpNodeClientSides(options: QwpNodeClientOptions): {
   const ingress: QwpNodeIngressOptions = {
     ...shared,
     ...definedOnly(options.ingress),
+    // Typed options may expose the owner through a prototype getter.
+    ownedBy: options.ingress?.ownedBy,
     url: routed(url, "write/v4"),
     failoverUrls: failoverUrls?.map((endpoint) => routed(endpoint, "write/v4")),
   };

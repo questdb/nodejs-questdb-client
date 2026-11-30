@@ -1198,7 +1198,9 @@ included -- and checks it there:
   `QwpUpgradeError.reason` and appends it to the message, as in
   `[reason=owned_by refused: fx_ingest does not exist]`.
 
-`ownedBy` belongs to the connection, not to the journaled frames. When one
+A sender captures `ownedBy` when it is created and uses that owner on every
+reconnect. Changing the options for another sender does not change the first
+sender's owner. The journaled frames themselves carry no owner: when one
 sender adopts another's orphan slot, it replays with its **own** `ownedBy`, or
 without an owner if it has none configured. Use separate `storeAndForward.directory`
 roots for senders that require different owners. Likewise, drain pending frames
@@ -1317,9 +1319,10 @@ a rejected credential. Every other rejected status keeps the sweep walking,
 including `404`, which one node can return mid-deploy while its peers are healthy.
 A sweep mixing such attempts stays retryable if any one of them was. Node.js reports
 `QwpUpgradeError.reason` only for an uncompressed `text/plain` body that arrives
-in full with the response headers. It reads at most the first 4,096 bytes, removes
-control and other invisible characters, and caps the displayed reason at 256
-characters. Other responses retain the HTTP status without a reason.
+in full with the response headers. It decodes at most the first 4,096 bytes using
+the declared charset (UTF-8 if absent), removes control and other invisible
+characters, and caps the displayed reason at 256 characters. An unsupported
+charset or invalid text leaves the HTTP status intact without a reason.
 
 Note how this composes with health ranking. A non-orderly close demotes the endpoint
 it happened on, so a peer that answers `401` can rank ahead of the endpoint that just

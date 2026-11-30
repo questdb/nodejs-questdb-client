@@ -4748,60 +4748,70 @@ describe("QWP ingress reconnect and replay", () => {
     await session.close();
   });
 
-  it("bounds an orphan's unconfirmed owner like a missing durable ACK", async () => {
-    // The writable endpoints lack the feature, which a rolling upgrade clears,
-    // so an orphan rides the gap out within the settle budget and quarantines
-    // the slot only once it runs out: replaying it elsewhere would auto-create
-    // tables without the owner the adopting sender requested.
-    const events: QwpReconnectEvent[] = [];
-    let factoryCalls = 0;
-    const session = await QwpIngressSession.connect(
-      async () => {
-        factoryCalls++;
-        throw new QwpOwnedByMismatchError(
-          "ws://primary/write/v4",
-          "team_a",
-          undefined,
-        );
-      },
-      {
-        backgroundStoreAndForward: true,
-        initialConnectMode: "async",
-        orphanStoreAndForward: true,
-        orphanDurableAckMismatchMaxDurationMs: 0,
-        reconnect: {
-          reconnectInitialBackoffMs: 0,
-          reconnectMaxBackoffMs: 0,
-          onEvent: (event) => events.push(event),
+  it.each([0, 15])(
+    "reports the last owner gap separately from the shared budget (%i earlier ACK gaps)",
+    async (ackGaps) => {
+      // The writable endpoints lack the feature, which a rolling upgrade clears,
+      // so an orphan rides the gap out within the settle budget and quarantines
+      // the slot only once it runs out: replaying it elsewhere would auto-create
+      // tables without the owner the adopting sender requested.
+      const events: QwpReconnectEvent[] = [];
+      let factoryCalls = 0;
+      const session = await QwpIngressSession.connect(
+        async () => {
+          if (++factoryCalls <= ackGaps) {
+            throw new QwpDurableAckUnavailableError("ws://primary/write/v4");
+          }
+          throw new QwpOwnedByMismatchError(
+            "ws://primary/write/v4",
+            "team_a",
+            undefined,
+          );
         },
-        replayStore: new TrackingReplayStore(),
-      },
-    );
+        {
+          backgroundStoreAndForward: true,
+          initialConnectMode: "async",
+          orphanStoreAndForward: true,
+          orphanDurableAckMismatchMaxDurationMs: 0,
+          reconnect: {
+            reconnectInitialBackoffMs: 0,
+            reconnectMaxBackoffMs: 0,
+            onEvent: (event) => events.push(event),
+          },
+          replayStore: new TrackingReplayStore(),
+        },
+      );
 
-    await session.closed;
-    expect(factoryCalls).toBe(16);
-    const failure = session.metrics.lastError;
-    expect(failure).toBeInstanceOf(QwpOwnedByPersistentFailureError);
-    expect(failure).toMatchObject({
-      attempts: 16,
-      cause: expect.any(QwpOwnedByMismatchError),
-    });
-    expect(failure?.message).toMatch(
-      /^QWP owned_by remained unconfirmed for an orphan replay slot \[attempts=16\/16, episodeMs=[\d.]+\]: QWP server did not confirm owned_by/,
-    );
-    // session.closed does not wait for onEvent. Drain the inbox and verify
-    // close didn't drop the notification we're checking for.
-    await session.close();
-    expect(session.metrics.droppedConnectionNotifications).toBe(0);
-    expect(
-      events.some(
-        (event) =>
-          event.kind === QWP_RECONNECT_EVENT_KIND.DURABLE_ACK_UNAVAILABLE ||
-          event.kind ===
+      await session.closed;
+      expect(factoryCalls).toBe(16);
+      const failure = session.metrics.lastError;
+      expect(failure).toBeInstanceOf(QwpOwnedByPersistentFailureError);
+      expect(failure).toMatchObject({
+        attempts: 16,
+        cause: expect.any(QwpOwnedByMismatchError),
+      });
+      expect(failure?.message).toMatch(
+        /^QWP orphan replay capability gap persisted \[attempts=16\/16, episodeMs=[\d.]+\]; final sweep: QWP server did not confirm owned_by/,
+      );
+      // session.closed does not wait for onEvent. Drain the inbox and verify
+      // close didn't drop the notification we're checking for.
+      await session.close();
+      expect(session.metrics.droppedConnectionNotifications).toBe(0);
+      expect(
+        events.filter(
+          (event) =>
+            event.kind === QWP_RECONNECT_EVENT_KIND.DURABLE_ACK_UNAVAILABLE,
+        ),
+      ).toHaveLength(ackGaps);
+      expect(
+        events.some(
+          (event) =>
+            event.kind ===
             QWP_RECONNECT_EVENT_KIND.DURABLE_ACK_PERSISTENT_FAILURE,
-      ),
-    ).toBe(false);
-  });
+        ),
+      ).toBe(false);
+    },
+  );
 
   it("shares one orphan capability-gap budget between durable ACK and owned_by", async () => {
     // Either gap is a sweep that found the cluster short of a capability the
@@ -4861,6 +4871,9 @@ describe("QWP ingress reconnect and replay", () => {
     expect(session.metrics.lastError).toMatchObject({
       name: "QwpDurableAckPersistentFailureError",
       attempts: 16,
+      message: expect.stringMatching(
+        /capability gap persisted \[attempts=16\/16, .*\]; final sweep: QWP durable ACK was requested/,
+      ),
     });
     await session.close();
   });
