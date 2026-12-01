@@ -29,9 +29,9 @@ export interface SweepFailureReporter {
  * one per endpoint as it fails, then a single `all-endpoints-unreachable` once
  * none accepted the connection.
  *
- * A credential failure stops the sweep, because the credential is the same for
- * every endpoint, so neither event follows it. A server rejecting the
- * credentials is reported as `auth-failed`. A credential the client could not
+ * An authentication failure stops the sweep, so neither event follows it. A
+ * server refusing the credentials or the owner requested on a Node write
+ * upgrade is reported as `auth-failed`. A credential the client could not
  * produce -- a browser `auth` provider that threw or returned an invalid one --
  * is reported as `endpoint-attempt-failed` instead: no server refused it. Any
  * other verdict that stops the sweep at the endpoint that returned it, such as
@@ -101,20 +101,15 @@ export function createSweepFailureReporter(
   };
 }
 
-/**
- * A failure that ends the sweep at the endpoint that returned it: a credential
- * failure, which every endpoint would repeat, or an upgrade verdict that tells
- * the sweep not to try the next endpoint.
- */
+/** Authentication failures and explicit stop verdicts end the endpoint sweep. */
 function stopsSweep(error: unknown): error is QwpUpgradeError {
   return (
-    isCredentialFailure(error) ||
+    isAuthenticationFailure(error) ||
     (error instanceof QwpUpgradeError && error.tryNextEndpoint === false)
   );
 }
 
-/** A credential failure: the server refused it, or none could be produced. */
-function isCredentialFailure(error: unknown): error is QwpUpgradeError {
+function isAuthenticationFailure(error: unknown): error is QwpUpgradeError {
   return (
     error instanceof QwpUpgradeError &&
     error.kind === QWP_UPGRADE_ERROR_KIND.AUTHENTICATION
@@ -122,7 +117,7 @@ function isCredentialFailure(error: unknown): error is QwpUpgradeError {
 }
 
 function endpointFailureKind(error: unknown): QwpReconnectEventKind {
-  return isCredentialFailure(error) && !isQwpCredentialUnavailable(error)
+  return isAuthenticationFailure(error) && !isQwpCredentialUnavailable(error)
     ? QWP_RECONNECT_EVENT_KIND.AUTH_FAILED
     : QWP_RECONNECT_EVENT_KIND.ENDPOINT_ATTEMPT_FAILED;
 }

@@ -232,16 +232,24 @@ export const QWP_RECONNECT_EVENT_KIND = {
    */
   ALL_ENDPOINTS_UNREACHABLE: "all-endpoints-unreachable",
   /**
-   * The server rejected the credentials with HTTP 401 or 403. A credential
-   * applies to the whole cluster, so the sweep stops at that endpoint and no
-   * `all-endpoints-unreachable` follows. Browsers report it only when the
-   * `sessionBootstrap` request is rejected, because their WebSocket API hides
-   * the upgrade status.
+   * The server returned HTTP 401 or 403. On Node ingress, a 403 can mean
+   * that the server refused the requested `ownedBy` owner rather than the
+   * credentials. The sweep stops and no `all-endpoints-unreachable` follows.
+   * Browsers report this only for a rejected `sessionBootstrap` request,
+   * because their WebSocket API hides the upgrade status.
    */
   AUTH_FAILED: "auth-failed",
-  /** An unbounded SF loop is waiting for durable-ACK-capable endpoints. */
+  /**
+   * An unbounded SF loop is waiting for durable-ACK-capable endpoints. The
+   * attempt count and elapsed time also include preceding owner gaps in the
+   * same capability-gap episode.
+   */
   DURABLE_ACK_UNAVAILABLE: "durable-ack-unavailable",
-  /** An orphan exhausted its consecutive durable-ACK mismatch budget. */
+  /**
+   * A missing durable ACK exhausted an orphan's capability-gap budget. The
+   * attempt count and elapsed time also include preceding owner gaps in the
+   * same episode.
+   */
   DURABLE_ACK_PERSISTENT_FAILURE: "durable-ack-persistent-failure",
   /** Every reachable ingress endpoint is temporarily unable to be primary. */
   PRIMARY_UNAVAILABLE: "primary-unavailable",
@@ -252,7 +260,11 @@ export type QwpReconnectEventKind =
 
 export interface QwpReconnectEvent {
   readonly kind: QwpReconnectEventKind;
-  /** One-based reconnect sweep number; zero for lifecycle-only events. */
+  /**
+   * One-based reconnect sweep number; zero for lifecycle-only events. The
+   * durable-ACK events count the sweeps of the current capability-gap episode
+   * instead, owner gaps included.
+   */
   readonly attempt: number;
   readonly timestampMs: number;
   /**
@@ -407,6 +419,8 @@ export interface QwpUpgradeErrorDetails {
   url?: string | URL;
   statusCode?: number;
   statusMessage?: string;
+  /** The rejection's plain-text body, sanitized for display. */
+  reason?: string;
   serverRole?: string;
   serverZone?: string;
   closeCode?: number;
@@ -446,6 +460,16 @@ export class QwpUpgradeError extends Error {
   readonly url?: string | URL;
   readonly statusCode?: number;
   readonly statusMessage?: string;
+  /**
+   * The plain-text body of a rejected upgrade, when the server sent one:
+   * QuestDB explains some refusals there, such as an `ownedBy` owner the
+   * principal may not name, which it answers with 403 like a rejected
+   * credential. Node.js only, and only when the whole uncompressed
+   * `text/plain` body arrived with the response headers. Control and other
+   * invisible characters are removed and the result is cut to at most 256
+   * characters.
+   */
+  readonly reason?: string;
   readonly serverRole?: string;
   readonly serverZone?: string;
   readonly closeCode?: number;
@@ -465,6 +489,7 @@ export class QwpUpgradeError extends Error {
       details.url === undefined ? undefined : redactQwpEndpoint(details.url);
     this.statusCode = details.statusCode;
     this.statusMessage = details.statusMessage;
+    this.reason = details.reason;
     this.serverRole = details.serverRole;
     this.serverZone = details.serverZone;
     this.closeCode = details.closeCode;

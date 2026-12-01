@@ -1,16 +1,17 @@
 // Node.js WebSocket, UDP and store-and-forward adapter over the shared QWP
 // protocol/session APIs. The package root (index.ts) re-exports its public
-// names; connectQwpNodeIngress() is exported for the senders and tests, and
-// connectQwpNodeWebSocket() for tests only. A line comment, not a doc comment:
-// declaration bundling would attach a doc comment here to the first public
-// declaration that follows it.
+// names; connectQwpNodeIngress() and connectQwpNodeWebSocket() are exported
+// for tests only. A line comment, not a doc comment: declaration bundling
+// would attach a doc comment here to the first public declaration that
+// follows it.
 export * from "../../client-core/src/qwp";
 
 import type { Agent } from "node:http";
-import type { IncomingHttpHeaders } from "node:http";
+import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
 import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { MIMEType } from "node:util";
 import WebSocket from "ws";
 import { log } from "./logging";
 import { validateQwpWebSocketAgent } from "./qwp-node/websocket-agent";
@@ -39,6 +40,13 @@ import { validateQwpMaxBatchRows } from "../../client-core/src/_qwp/_internal/eg
 import { selectsQwpSyncInitialConnect } from "../../client-core/src/_qwp/_internal/reconnecting-ingress-connection";
 import { safelyInvoke } from "../../client-core/src/_qwp/_internal/safe-callback";
 import { assertNoQwpIngressRouting } from "../../client-core/src/_qwp/_internal/option-sections";
+import { sanitizeQwpDisplayText } from "../../client-core/src/_qwp/_internal/display-text";
+import {
+  assertNoQwpOwnedByHeaderConflict,
+  encodeQwpOwnedBy,
+  QwpOwnedByMismatchError,
+  validateQwpOwnedBy,
+} from "../../client-core/src/_qwp/owned-by";
 import {
   normalizeQwpNodeClientOptions,
   QWP_DEFAULT_SENDER_ID,
@@ -153,6 +161,9 @@ export type {
 } from "./qwp-node/orphan-drainer";
 
 export type { QwpWebSocketLike } from "../../client-core/src/_qwp/_internal/websocket-connection";
+// Node.js alone reads the upgrade response that confirms an owner, so only
+// this package root exports the failure.
+export { QwpOwnedByMismatchError } from "../../client-core/src/_qwp/owned-by";
 
 /**
  * Default `X-QWP-Client-Id`, which QuestDB records in server-side diagnostics.
@@ -188,7 +199,16 @@ export interface QwpNodeUpgradeRejection {
   statusCode: number;
   statusMessage?: string;
   headers: IncomingHttpHeaders;
+  /**
+   * The decoded text of an uncompressed `text/plain` rejection. The default
+   * transport reads at most the first 4,096 bytes, only if the whole body
+   * arrived with the headers, using the declared charset or UTF-8 by default.
+   */
+  body?: string;
 }
+
+/** Body bytes of a rejected upgrade read for its reason. */
+const MAX_REJECTED_UPGRADE_BODY_BYTES = 4_096;
 
 function classifyUpgradeRejection(
   url: string | URL,
@@ -204,8 +224,14 @@ function classifyUpgradeRejection(
         ? QWP_UPGRADE_ERROR_KIND.ROLE_REJECTED
         : QWP_UPGRADE_ERROR_KIND.HTTP_REJECTED;
   const suffix = statusMessage ? ` ${statusMessage}` : "";
+  // QuestDB explains some refusals in the body, and one of them answers 403
+  // without rejecting a credential: an ownedBy owner the principal may not
+  // name. Without the reason, that read like a bad password.
+  const reason = rejectionReason(rejection);
   return new QwpUpgradeError(
-    `QWP WebSocket upgrade rejected with HTTP ${statusCode}${suffix}`,
+    `QWP WebSocket upgrade rejected with HTTP ${statusCode}${suffix}${
+      reason === undefined ? "" : ` [reason=${reason}]`
+    }`,
     {
       kind,
       // A 5xx or a 429 is what a proxy, a load balancer, or a rolling restart
@@ -220,10 +246,86 @@ function classifyUpgradeRejection(
       url,
       statusCode,
       statusMessage,
+      reason,
       serverRole,
       serverZone,
     },
   );
+}
+
+function rejectionCharset(headers: IncomingHttpHeaders): string | undefined {
+  const encoding = headerValue(headers, "content-encoding")?.toLowerCase();
+  const type = headerValue(headers, "content-type");
+  if (!type || (encoding !== undefined && encoding !== "identity")) return;
+  try {
+    const mediaType = new MIMEType(type);
+    if (mediaType.essence === "text/plain") {
+      return mediaType.params.get("charset") ?? "utf-8";
+    }
+  } catch {
+    // A malformed Content-Type says nothing about the HTTP status.
+  }
+}
+
+function rejectionReason(
+  rejection: QwpNodeUpgradeRejection,
+): string | undefined {
+  if (
+    rejection.body === undefined ||
+    rejectionCharset(rejection.headers) === undefined
+  ) {
+    return undefined;
+  }
+  const reason = sanitizeQwpDisplayText(rejection.body.trim()).trim();
+  return reason || undefined;
+}
+
+/**
+ * Hands over the decoded text of a rejected upgrade, when all of it
+ * arrived together with the headers -- QuestDB writes a refusal's reason in
+ * the same packet -- and undefined otherwise. Best effort, as in the Java
+ * client: it waits for no further bytes, so a body still in flight, or one
+ * that never ends, costs the rejection its reason rather than its prompt
+ * report. Keeps at most the first 4,096 bytes.
+ */
+function readRejectedUpgradeBody(
+  response: IncomingMessage,
+  done: (body: string | undefined) => void,
+): void {
+  // A connection dropped mid-body is still an HTTP rejection.
+  response.on("error", () => undefined);
+  const charset = rejectionCharset(response.headers);
+  if (charset === undefined) {
+    response.resume();
+    done(undefined);
+    return;
+  }
+  // Node parses the rest of the current socket read after the response event.
+  // Leave the stream paused so read(n) takes only the prefix, even if several
+  // chunks arrived. Never wait for a later read to finish an incomplete body.
+  setImmediate(() => {
+    const length = Math.min(
+      response.readableLength,
+      MAX_REJECTED_UPGRADE_BODY_BYTES,
+    );
+    const truncated = length < response.readableLength;
+    const prefix: Buffer | null =
+      response.complete && length > 0 ? response.read(length) : null;
+    response.resume();
+    let body: string | undefined;
+    if (prefix) {
+      try {
+        // Streaming drops a partial final character at the byte limit. A bad
+        // sequence inside the prefix or an unknown charset means no reason.
+        body = new TextDecoder(charset, { fatal: true }).decode(prefix, {
+          stream: truncated,
+        });
+      } catch {
+        // Keep the status and retry classification, not corrupted text.
+      }
+    }
+    done(body);
+  });
 }
 
 function headerValue(
@@ -311,6 +413,28 @@ export interface QwpNodeIngressOptions
    * durableAckKeepaliveMs takes effect only alongside it.
    */
   requestDurableAck?: boolean;
+  /**
+   * Names the owner of the tables and columns this sender auto-creates, the
+   * way `OWNED BY` does in SQL: QuestDB Enterprise grants them to this user,
+   * group or service account instead of the authenticated principal. A
+   * principal may name itself or one of its groups. An external user, such as
+   * one authenticated with an OpenID Connect token, cannot own anything
+   * itself, so it must name one of its groups to have tables or columns
+   * auto-created at all. The `owned_by` connect-string key.
+   *
+   * Sent as `X-QWP-Owned-By` on every `/write/v4` upgrade, reconnects,
+   * failovers and orphan drains included, and checked there. The journal does
+   * not store the owner: an orphan drainer uses the adopting sender's
+   * `ownedBy`. Use separate journal roots when senders that adopt sibling
+   * slots need different owners.
+   *
+   * A server that refuses the owner answers 403, which fails the connection
+   * like a rejected credential. `QwpUpgradeError.reason` can carry the
+   * server's explanation. If the server does not confirm the owner, the
+   * connection fails with {@link QwpOwnedByMismatchError} before any frames
+   * are sent. Needs QuestDB Enterprise with access control enabled.
+   */
+  ownedBy?: string;
   /**
    * Upgrades the default in-memory ingress replay to persistent Node
    * store-and-forward, journalled in this sender's `senderId` slot below the
@@ -562,8 +686,8 @@ function egressTransportOptions(
 
 /**
  * Opens one Node QWP WebSocket with the upgrade headers required by QuestDB,
- * walking `failoverUrls` as a session would. Set `requestDurableAck` only for
- * an ingress (`/write/v4`) endpoint.
+ * walking `failoverUrls` as a session would. Set `requestDurableAck` and
+ * `ownedBy` only for an ingress (`/write/v4`) endpoint.
  *
  * @internal A raw connection with no session over it. The package root does
  * not export it: the senders and connectQwpNodeEgress() open their own
@@ -571,15 +695,16 @@ function egressTransportOptions(
  */
 export function connectQwpNodeWebSocket(
   options: QwpNodeWebSocketOptions &
-    Pick<QwpNodeIngressOptions, "requestDurableAck">,
+    Pick<QwpNodeIngressOptions, "requestDurableAck" | "ownedBy">,
 ): Promise<QwpBinaryConnection> {
-  return createQwpNodeConnectionFactory(options)();
+  return createQwpNodeConnectionFactory(options, options.ownedBy)();
 }
 
 /** Creates a stateful Node endpoint walker suitable for session reconnects. */
 function createQwpNodeConnectionFactory(
   options: QwpNodeWebSocketOptions &
     Pick<QwpNodeIngressOptions, "requestDurableAck">,
+  ownedBy: string | undefined,
   healthTracker?: QwpFailoverHealthTracker,
   resetClassificationsAfterExhaustion = true,
 ): QwpConnectionFactory {
@@ -592,6 +717,7 @@ function createQwpNodeConnectionFactory(
         endpoint,
         signal,
         options.requestDurableAck === true,
+        ownedBy,
       ),
     {
       // No target or zone. Only the primary accepts a write upgrade: a
@@ -630,8 +756,18 @@ function connectQwpNodeEndpoint(
   // A parameter rather than an options field: the egress path passes false,
   // so no shared options object can ask /read/v1 for durable ACK.
   requestDurableAck: boolean,
+  // Likewise: /read/v1 creates nothing, so egress names no owner.
+  ownedBy?: string,
 ): Promise<QwpBinaryConnection> {
   validateQwpWebSocketTimeouts(options);
+  let owner: string | undefined;
+  let ownedByHeader: string | undefined;
+  try {
+    owner = validateQwpOwnedBy(ownedBy);
+    ownedByHeader = owner === undefined ? undefined : encodeQwpOwnedBy(owner);
+  } catch (error) {
+    return Promise.reject(qwpNonRetryable(error as TypeError));
+  }
   let endpointUrl: URL;
   try {
     endpointUrl = new URL(endpoint);
@@ -702,6 +838,16 @@ function connectQwpNodeEndpoint(
   if (requestDurableAck) {
     headers["X-QWP-Request-Durable-Ack"] = "true";
   }
+  if (ownedByHeader !== undefined) {
+    // The senders and the pooled client reject this when they are created; a
+    // caller of the raw connector meets it here.
+    try {
+      assertNoQwpOwnedByHeaderConflict(owner, headers);
+    } catch (error) {
+      return Promise.reject(qwpNonRetryable(error as Error));
+    }
+    headers["X-QWP-Owned-By"] = ownedByHeader;
+  }
 
   const factory =
     options.webSocketFactory ??
@@ -742,12 +888,14 @@ function connectQwpNodeEndpoint(
         : new WebSocket(url, wsOptions);
       socket.once("upgrade", (response) => init.onUpgrade(response.headers));
       socket.once("unexpected-response", (_request, response) => {
-        init.onUpgradeRejected({
-          statusCode: response.statusCode ?? 0,
-          statusMessage: response.statusMessage,
-          headers: response.headers,
+        readRejectedUpgradeBody(response, (body) => {
+          init.onUpgradeRejected({
+            statusCode: response.statusCode ?? 0,
+            statusMessage: response.statusMessage,
+            headers: response.headers,
+            body,
+          });
         });
-        response.resume();
       });
       const qwpSocket = socket as unknown as QwpWebSocketLike;
       qwpSocket.sendWithCallback = (data, callback) => {
@@ -818,6 +966,16 @@ function connectQwpNodeEndpoint(
           endpoint,
         );
       }
+      if (owner !== undefined) {
+        // A server that accepts the owner echoes it in the canonical encoding
+        // this client sent, and one that refuses it answers 403 instead. No
+        // echo is a server that does not know the header and ignored it: the
+        // tables this connection auto-creates would not get the owner.
+        const echo = headerValue(upgradeHeaders, "x-qwp-owned-by");
+        if (echo !== ownedByHeader) {
+          throw new QwpOwnedByMismatchError(endpoint, owner, echo);
+        }
+      }
       const durableAckEnabled =
         headerValue(upgradeHeaders, "x-qwp-durable-ack")?.toLowerCase() ===
         "enabled";
@@ -845,16 +1003,18 @@ function connectQwpNodeEndpoint(
 /**
  * Opens a Node WebSocket and starts an ingress ACK/NACK session.
  *
- * @internal The session factory behind createQwpNodeSender(). The package root
- * does not export it: applications publish through a sender, as in the Java,
- * Rust and Python clients.
+ * @internal Opens the session a sender opens, for tests that drive it without
+ * a sender. createQwpNodeSender() does not call it: the sender captures
+ * `ownedBy` once, when it is created, and calls the shared implementation
+ * directly. The package root does not export it: applications publish
+ * through a sender, as in the Java, Rust and Python clients.
  */
 export async function connectQwpNodeIngress(
   options: QwpNodeIngressOptions,
   /** Cancels a first connect still negotiating; see QwpIngressSession.connect. */
   signal?: AbortSignal,
 ): Promise<QwpIngressSession> {
-  return connectQwpNodeIngressInternal(options, true, undefined, signal);
+  return connectQwpNodeIngressInternal(options, options.ownedBy, signal);
 }
 
 /** Ingress options plus the session handoffs only this adapter sets. */
@@ -863,9 +1023,9 @@ type QwpNodeIngressInternalOptions = QwpNodeIngressOptions &
 
 async function connectQwpNodeIngressInternal(
   options: QwpNodeIngressInternalOptions,
-  startOrphanDrainer: boolean,
-  sharedHealthTracker?: QwpFailoverHealthTracker,
+  ownedBy: string | undefined,
   signal?: AbortSignal,
+  sharedHealthTracker?: QwpFailoverHealthTracker,
 ): Promise<QwpIngressSession> {
   // Resolved first, so a malformed keepalive is rejected before any journal
   // work. Without requestDurableAck it is ignored, as in the Java and Rust
@@ -878,7 +1038,8 @@ async function connectQwpNodeIngressInternal(
     sharedHealthTracker ??
     createQwpFailoverHealthTracker(options.url, options.failoverUrls);
   const storeAndForward = resolveNodeStoreAndForwardOptions(options);
-  if (storeAndForward && options.orphanStoreAndForward !== true) {
+  const foreground = options.orphanStoreAndForward !== true;
+  if (storeAndForward && foreground) {
     await warnAboutUnreachableJournal(
       storeAndForwardRoot(options.storeAndForward!),
       storeAndForward.directory,
@@ -937,16 +1098,17 @@ async function connectQwpNodeIngressInternal(
     priorSenderErrorDeliveries: () => recoveryDeliveries.count,
   };
   const orphanDrainer =
-    startOrphanDrainer && storeAndForward?.drainOrphans === true
+    foreground && storeAndForward?.drainOrphans === true
       ? createStandaloneOrphanDrainer(
-          { ...options, storeAndForward },
+          { ...options, ownedBy, storeAndForward },
           healthTracker,
         )
       : undefined;
   const connectionFactory = createQwpNodeConnectionFactory(
     options,
+    ownedBy,
     healthTracker,
-    startOrphanDrainer,
+    foreground,
   );
   let session: QwpIngressSession;
   try {
@@ -958,7 +1120,7 @@ async function connectQwpNodeIngressInternal(
   } catch (error) {
     if (
       !storeAndForward ||
-      options.orphanStoreAndForward === true ||
+      !foreground ||
       !isQuarantinableReplayRecoveryError(error)
     ) {
       throw error;
@@ -1099,8 +1261,12 @@ export function createQwpNodeSender(options: QwpNodeIngressOptions): QwpSender {
   // belongs with the other construction-time rejections.
   assertUniformQwpEndpointScheme(options.url, options.failoverUrls);
   assertNoQwpIngressRouting(options, "", "set it on the egress options");
+  // Journaled frames carry no owner. Bind it here, including an absent owner,
+  // so lazy startup, foreground replay and orphan adoption all use the same one.
+  const ownedBy = validateQwpOwnedBy(options.ownedBy);
+  assertNoQwpOwnedByHeaderConflict(ownedBy, options.headers);
   return createQwpSender(
-    (signal) => connectQwpNodeIngress(options, signal),
+    (signal) => connectQwpNodeIngressInternal(options, ownedBy, signal),
     options,
   );
 }
@@ -1413,7 +1579,8 @@ function createNodeOrphanDrainer(
             drainOrphans: false,
           },
         },
-        false,
+        options.ownedBy,
+        undefined,
         healthTracker,
       ),
   });

@@ -743,6 +743,7 @@ function createConfiguredQwpSender(
   // programmatic options object, so it reads options.qwp.webSocket directly.
   return qwpNode.createQwpNodeSender({
     ...configuredWebSocket,
+    ownedBy: configuredWebSocket.ownedBy,
     url: `${options.protocol}://${options.host}:${options.port}${QWP_INGRESS_PATH}`,
     agent,
     authorization,

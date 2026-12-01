@@ -23,14 +23,15 @@ export type { Logger } from "./logging";
 export { bigintToTwosComplementBytes } from "./utils";
 // QWP: the shared protocol barrel plus the Node.js runtime adapter. The adapter
 // is re-exported by name rather than with `export *` because qwp.ts also
-// exports internal helpers: the ingress-session factory behind its senders and
-// a raw WebSocket connector for tests.
+// exports internal helpers for tests: an ingress-session factory and a raw
+// WebSocket connector.
 export * from "../../client-core/src/qwp";
 export {
   QWP_ORPHAN_DRAIN_EVENT_KIND,
   QWP_ORPHAN_FAILED_SENTINEL,
   QWP_SF_BACKPRESSURE_POLICY,
   QWP_SF_DURABILITY,
+  QwpOwnedByMismatchError,
   QwpReplayStoreAppendTimeoutError,
   QwpReplayStoreBatchTooLargeError,
   QwpReplayStoreCheckpointError,

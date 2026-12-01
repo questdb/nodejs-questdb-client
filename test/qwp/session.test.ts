@@ -802,7 +802,7 @@ describe("QWP WebSocket adapters", () => {
     const socket = new FakeWebSocket();
     const events: string[] = [];
     const connecting = connectQwpBrowserWebSocket({
-      url: "wss://questdb.example/proxy/write/v4?tenant=blue&query=stale&session=false&qwp_browser_handshake=v1&qwp_accept_encoding=zstd&qwp_max_batch_rows=10",
+      url: "wss://questdb.example/proxy/write/v4?tenant=blue&query=stale&session=false&qwp_browser_handshake=v1&qwp_accept_encoding=zstd&qwp_max_batch_rows=10&qwp_owned_by=team",
       sessionBootstrap: {
         authentication: { type: "bearer", token: "rest-token" },
         fetch: async (input) => {
@@ -827,6 +827,7 @@ describe("QWP WebSocket adapters", () => {
     expect(bootstrapUrl.searchParams.has("qwp_browser_handshake")).toBe(false);
     expect(bootstrapUrl.searchParams.has("qwp_accept_encoding")).toBe(false);
     expect(bootstrapUrl.searchParams.has("qwp_max_batch_rows")).toBe(false);
+    expect(bootstrapUrl.searchParams.has("qwp_owned_by")).toBe(false);
     expect(events[1]).toBe("websocket");
     await connection.close();
   });
@@ -3539,6 +3540,128 @@ describe("QWP browser credential authentication", () => {
         await sender.close().catch(() => undefined);
       }
     }
+  });
+});
+
+describe("QWP browser owned_by", () => {
+  // A name the URL must encode: UTF-8, a space, '+' and '%'.
+  const owner = "café team+%1";
+
+  it("names the owner in the qwp_owned_by parameter of every ingress upgrade", async () => {
+    // A browser cannot set X-QWP-Owned-By, so the owner travels in the URL,
+    // which QuestDB reads when the header is absent and decodes as UTF-8,
+    // '+' as a space.
+    const urls: string[] = [];
+    const factory = (url: string | URL, protocols?: string | string[]) => {
+      urls.push(String(url));
+      return asQwpSocket(questDbBrowserSocket(url, protocols));
+    };
+    const connection = await createQwpBrowserConnectionFactory({
+      url: "ws://localhost:9000/write/v4?tenant=blue",
+      ownedBy: owner,
+      webSocketFactory: factory,
+    })();
+    await connection.close();
+    // The raw path asks for no SERVER_INFO without durable ACK, but still
+    // names the owner.
+    const raw = await connectQwpBrowserWebSocket({
+      url: "ws://localhost:9000/write/v4",
+      ownedBy: owner,
+      webSocketFactory: factory,
+    });
+    await raw.close();
+
+    expect(urls).toHaveLength(2);
+    const [ingress, rawIngress] = urls.map((url) => new URL(url));
+    expect(ingress.searchParams.get("tenant")).toBe("blue");
+    expect(ingress.searchParams.get("qwp_browser_handshake")).toBe("v1");
+    expect(ingress.searchParams.get("qwp_owned_by")).toBe(owner);
+    expect(ingress.search).toContain("qwp_owned_by=caf%C3%A9+team%2B%251");
+    expect(rawIngress.searchParams.get("qwp_owned_by")).toBe(owner);
+    expect(rawIngress.searchParams.has("qwp_browser_handshake")).toBe(false);
+  });
+
+  it("keeps a browser sender's owner through lazy connect and reconnect", async () => {
+    const owners: (string | null)[] = [];
+    const sockets: FakeWebSocket[] = [];
+    const options = {
+      url: "wss://questdb.example/write/v4",
+      ownedBy: owner,
+      reconnect: { reconnectInitialBackoffMs: 1, reconnectMaxBackoffMs: 1 },
+      webSocketFactory: (url: string | URL, protocols?: string | string[]) => {
+        owners.push(new URL(url).searchParams.get("qwp_owned_by"));
+        const socket = questDbBrowserSocket(url, protocols);
+        sockets.push(socket);
+        return asQwpSocket(socket);
+      },
+    };
+    const sender = createQwpBrowserSender(options);
+    try {
+      options.ownedBy = "changed_before_connect";
+      await sender.connect();
+      options.ownedBy = "changed_before_reconnect";
+      sockets[0].close(1006, "dropped");
+      await vi.waitFor(() => expect(owners).toEqual([owner, owner]));
+    } finally {
+      await sender.close();
+    }
+  });
+
+  it("sends a getter-backed owner on ingress but not on queries or REST bootstrap", async () => {
+    class Ingress {
+      get ownedBy(): string {
+        return "team_a";
+      }
+    }
+    const urls: string[] = [];
+    const client = await connectQwpBrowserClient({
+      cluster: {
+        url: "ws://localhost:9000",
+        sessionBootstrap: {
+          authentication: { type: "bearer", token: "rest-token" },
+          fetch: async (input) => {
+            urls.push(String(input));
+            return new Response("{}", { status: 200 });
+          },
+        },
+        webSocketFactory: (url, protocols) => {
+          urls.push(String(url));
+          return asQwpSocket(questDbBrowserSocket(url, protocols));
+        },
+      },
+      ingress: new Ingress(),
+      pool: { senderPoolMin: 1, queryPoolMin: 1 },
+    });
+    await client.close();
+    const named = (path: string) =>
+      urls
+        .map((url) => new URL(url))
+        .filter((url) => url.pathname === path)
+        .map((url) => url.searchParams.get("qwp_owned_by"));
+    expect(named("/write/v4")).toEqual(["team_a"]);
+    expect(named("/read/v1")).toEqual([null]);
+    expect(named("/exec")).toEqual([null, null]);
+  });
+
+  it("rejects an owner that names nobody before connecting", () => {
+    expect(() =>
+      createQwpBrowserSender({
+        url: "ws://localhost:9000/write/v4",
+        ownedBy: " ",
+      }),
+    ).toThrow("ownedBy must not be empty or blank");
+    expect(() =>
+      createQwpBrowserClient({
+        cluster: { url: "ws://localhost:9000" },
+        ingress: { ownedBy: "" },
+      }),
+    ).toThrow("ingress.ownedBy must not be empty or blank");
+    expect(() =>
+      createQwpBrowserConnectionFactory({
+        url: "ws://localhost:9000/write/v4",
+        ownedBy: "team\uDC00",
+      }),
+    ).toThrow("ownedBy must not contain a lone surrogate");
   });
 });
 
