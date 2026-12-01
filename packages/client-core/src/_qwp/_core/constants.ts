@@ -93,9 +93,9 @@ export const QWP_EGRESS_CAPABILITY = {
   COMPRESSION: 0x00000004,
   /**
    * The server honours the query-details bits of `query_flags`: error
-   * positions, execution statistics, row counts, row windows and designated
-   * timestamps. A server without it ignores those bits and answers with the
-   * baseline frames.
+   * positions, execution statistics, row counts, row windows, designated
+   * timestamps and BINARY values without their bytes. A server without it
+   * ignores those bits and answers with the baseline frames.
    */
   QUERY_DETAILS: 0x00000010,
 } as const;
@@ -151,6 +151,13 @@ export const QWP_QUERY_FLAG_MAX_ROWS = 0x40;
  * result has none.
  */
 export const QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP = 0x80;
+/**
+ * `query_flags` bit: every RESULT_BATCH of the query carries each non-null
+ * BINARY value empty, zero bytes long, and a null as null, in the usual layout
+ * of the column. The server leaves the bytes out, as `/exec` does, which sends
+ * every BINARY value as `[]`. The flag adds no request field and no trailer.
+ */
+export const QWP_QUERY_FLAG_OMIT_BINARY_VALUES = 0x100;
 export const QWP_RESET_MASK_DICTIONARY = 0x01;
 
 export const QWP_SERVER_ROLE = {

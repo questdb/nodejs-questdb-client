@@ -40,6 +40,7 @@ import {
   QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
+  QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
@@ -8163,6 +8164,42 @@ describe("QWP egress reconnect and replay", () => {
         await expect(query.completion).resolves.toMatchObject({
           kind: "result-end",
           designatedTimestamp: 0,
+        });
+        await session.close();
+      }
+    });
+
+    it("asks a replacement endpoint to omit BINARY values where it can", async () => {
+      // A flag without a field or a trailer of its own: dropped for an endpoint
+      // without QUERY_DETAILS, which sends the values, and asked for again
+      // from one with it.
+      const omitted = encodeQwpQueryRequest({
+        requestId: 0n,
+        sql: "select 1",
+        queryFlags: QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
+      });
+      const baseline = encodeQwpQueryRequest({
+        requestId: 0n,
+        sql: "select 1",
+      });
+      for (const [capabilities, before, after] of [
+        [[DETAILS, QWP_EGRESS_CAPABILITY.QUERY_FLAGS], omitted, baseline],
+        [[QWP_EGRESS_CAPABILITY.QUERY_FLAGS, DETAILS], baseline, omitted],
+      ] as const) {
+        const {
+          session,
+          connections: [first, second],
+        } = await failoverSession([...capabilities]);
+        const query = await session.query("select 1", {
+          omitBinaryValues: true,
+        });
+        expect(first.sent[0]).toEqual(before);
+        first.drop();
+        await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+        expect(second.sent[0]).toEqual(after);
+        second.receive(resultEnd(query.requestId));
+        await expect(query.completion).resolves.toMatchObject({
+          kind: "result-end",
         });
         await session.close();
       }

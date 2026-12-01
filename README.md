@@ -552,7 +552,9 @@ client-wait times and JIT use to the completion as `stats`; `countRows: true`
 adds the size of the whole result as `rowCount`; and `designatedTimestamp: true`
 adds the index of the result's designated timestamp column as
 `designatedTimestamp`. `skipRows` and `maxRows` read a result one page at a time,
-like SQL `LIMIT`. These options need a server that
+like SQL `LIMIT`, and `omitBinaryValues: true` leaves the bytes of BINARY values
+out, as `/exec` does: each non-null value arrives empty. These options need a
+server that
 advertises the `QUERY_DETAILS` capability; see
 [QWP.md](QWP.md#error-positions-statistics-row-counts-and-paging) for how older
 servers are handled.

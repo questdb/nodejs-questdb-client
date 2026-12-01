@@ -10,6 +10,7 @@ import {
   QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
+  QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
@@ -222,6 +223,16 @@ export interface QwpEgressQueryOptions {
    */
   designatedTimestamp?: boolean;
   /**
+   * Ask the server to leave the bytes of BINARY values out of the result, as
+   * QuestDB's `/exec` does, which sends every BINARY value as `[]`. Each
+   * non-null BINARY value then arrives empty, zero bytes long, and a null as
+   * null; the other columns are unchanged. The server neither copies nor
+   * sends the bytes. Ignored by statements, and silently omitted when the
+   * server does not advertise QUERY_DETAILS, which then sends the values in
+   * full.
+   */
+  omitBinaryValues?: boolean;
+  /**
    * Rows to leave out at the start of the result set, like the offset of SQL
    * `LIMIT`. Zero, the default, leaves out none. A non-negative safe integer,
    * or a bigint no greater than 2^63 - 1. A server with QUERY_DETAILS ignores
@@ -269,6 +280,7 @@ interface QwpReplayableQueryRequest {
   readonly stats: boolean;
   readonly countRows: boolean;
   readonly designatedTimestamp: boolean;
+  readonly omitBinaryValues: boolean;
   /** Absent rather than zero when no rows are skipped. */
   readonly skipRows?: number | bigint;
   readonly maxRows?: number | bigint;
@@ -1588,6 +1600,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       stats: options.stats === true,
       countRows: options.countRows === true,
       designatedTimestamp: options.designatedTimestamp === true,
+      omitBinaryValues: options.omitBinaryValues === true,
       // Skipping no rows is no row window, so it needs no capability.
       skipRows: skipRows === 0 || skipRows === 0n ? undefined : skipRows,
       maxRows,
@@ -2348,13 +2361,17 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       if (request.designatedTimestamp) {
         queryFlags |= QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP;
       }
+      if (request.omitBinaryValues) {
+        queryFlags |= QWP_QUERY_FLAG_OMIT_BINARY_VALUES;
+      }
       if (request.skipRows !== undefined) {
         queryFlags |= QWP_QUERY_FLAG_SKIP_ROWS;
       }
       if (request.maxRows !== undefined) queryFlags |= QWP_QUERY_FLAG_MAX_ROWS;
     } else if (hasRowWindow(request)) {
-      // The reports above are dropped on such an endpoint, as the dictionary
-      // reset is without QUERY_FLAGS, so they stay safe in a rolling upgrade.
+      // The reports above, and the omission of BINARY values, are dropped on
+      // such an endpoint, as the dictionary reset is without QUERY_FLAGS, so
+      // they stay safe in a rolling upgrade.
       // A row window cannot be: the server would stream every row. A replay
       // never gets here, see withdrawUnreplayable().
       throw new QwpEgressRowWindowUnsupportedError(request.requestId);

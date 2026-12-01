@@ -24,6 +24,7 @@ import {
   QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
+  QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
@@ -173,6 +174,45 @@ function symbolDeltaBatch(
   }
   payload.writeUint8(0); // no nulls
   writeQwpVarint(payload, symbolId);
+  return encodeQwpFrame(
+    payload.toUint8Array(),
+    QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+    1,
+  );
+}
+
+/**
+ * A first RESULT_BATCH of one BINARY column `b`, where a null value is NULL.
+ * Under QWP_QUERY_FLAG_OMIT_BINARY_VALUES the server sends every other value
+ * empty.
+ */
+function binaryResultBatch(
+  requestId: bigint,
+  values: readonly (Uint8Array | null)[],
+): Uint8Array {
+  const payload = new QwpByteWriter();
+  payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(requestId);
+  writeQwpVarint(payload, 0); // batch sequence
+  writeQwpVarint(payload, 0); // empty dictionary delta start
+  writeQwpVarint(payload, 0); // empty dictionary delta count
+  writeQwpVarint(payload, 0); // table name
+  writeQwpVarint(payload, values.length); // rows
+  writeQwpVarint(payload, 1); // columns
+  writeString(payload, "b");
+  payload.writeUint8(QWP_COLUMN_TYPE.BINARY);
+  const nulls = new Uint8Array((values.length + 7) >> 3);
+  values.forEach((value, row) => {
+    if (value === null) nulls[row >> 3] |= 1 << (row & 7);
+  });
+  if (values.includes(null)) payload.writeUint8(1).writeBytes(nulls);
+  else payload.writeUint8(0);
+  // An offset per non-null value after the leading zero, then their bytes.
+  payload.writeUint32(0);
+  let offset = 0;
+  for (const value of values) {
+    if (value !== null) payload.writeUint32((offset += value.length));
+  }
+  for (const value of values) if (value !== null) payload.writeBytes(value);
   return encodeQwpFrame(
     payload.toUint8Array(),
     QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
@@ -4503,11 +4543,13 @@ describe("QwpEgressSession query details", () => {
   // flag, followed by timeout_ms, to a server that advertises the capability.
   const QUERY_TIMEOUT_CAPABILITY = 0x08;
   const QUERY_TIMEOUT_FLAG = 0x02;
-  const ALL_REPORTS: QwpEgressQueryOptions = {
+  // Every query-details option but the row window.
+  const ALL_DETAILS: QwpEgressQueryOptions = {
     errorPosition: true,
     stats: true,
     countRows: true,
     designatedTimestamp: true,
+    omitBinaryValues: true,
   };
 
   async function openSession(
@@ -4543,28 +4585,34 @@ describe("QwpEgressSession query details", () => {
       return requestTail(connection.sent[0], query.requestId, "select 1");
     };
 
-    // The designated timestamp's 0x80 makes the flags a two-byte varint.
-    expect(await capture(DETAILS, ALL_REPORTS)).toEqual([
+    // The designated timestamp's 0x80 and the omission of BINARY values'
+    // 0x100 make the flags a two-byte varint.
+    expect(await capture(DETAILS, ALL_DETAILS)).toEqual([
       0x80 |
         QWP_QUERY_FLAG_ERROR_POSITION |
         QWP_QUERY_FLAG_STATS |
         QWP_QUERY_FLAG_COUNT_ROWS,
-      QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP >> 7,
+      (QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP |
+        QWP_QUERY_FLAG_OMIT_BINARY_VALUES) >>
+        7,
     ]);
     expect(await capture(DETAILS, { designatedTimestamp: true })).toEqual([
       0x80, 0x01,
+    ]);
+    expect(await capture(DETAILS, { omitBinaryValues: true })).toEqual([
+      0x80, 0x02,
     ]);
     // The window values follow the flags, skip_rows first; 300 takes two
     // varint bytes.
     // Every flag bit but 0x02, which per-query timeouts own.
     expect(
       await capture(DETAILS, {
-        ...ALL_REPORTS,
+        ...ALL_DETAILS,
         resetDictionary: true,
         skipRows: 300,
         maxRows: 0n,
       }),
-    ).toEqual([0xfd, 0x01, 0xac, 0x02, 0x00]);
+    ).toEqual([0xfd, 0x03, 0xac, 0x02, 0x00]);
     // Skipping no rows is no row window.
     expect(await capture(DETAILS, { skipRows: 0, maxRows: 5 })).toEqual([
       QWP_QUERY_FLAG_MAX_ROWS,
@@ -4575,11 +4623,11 @@ describe("QwpEgressSession query details", () => {
     // A server without the capability is sent the request it understands,
     // as one without QUERY_FLAGS is for resetDictionary.
     expect(
-      await capture(QWP_EGRESS_CAPABILITY.QUERY_FLAGS, ALL_REPORTS),
+      await capture(QWP_EGRESS_CAPABILITY.QUERY_FLAGS, ALL_DETAILS),
     ).toEqual([]);
     expect(
       await capture(QWP_EGRESS_CAPABILITY.QUERY_FLAGS, {
-        ...ALL_REPORTS,
+        ...ALL_DETAILS,
         resetDictionary: true,
       }),
     ).toEqual([QWP_QUERY_FLAG_RESET_DICTIONARY]);
@@ -4587,10 +4635,10 @@ describe("QwpEgressSession query details", () => {
     expect(
       await capture(
         QWP_EGRESS_CAPABILITY.QUERY_FLAGS | QUERY_TIMEOUT_CAPABILITY,
-        { ...ALL_REPORTS, resetDictionary: true },
+        { ...ALL_DETAILS, resetDictionary: true },
       ),
     ).toEqual([QWP_QUERY_FLAG_RESET_DICTIONARY]);
-    expect(await capture(0, { ...ALL_REPORTS, skipRows: 0 })).toEqual([]);
+    expect(await capture(0, { ...ALL_DETAILS, skipRows: 0 })).toEqual([]);
   });
 
   it("leaves the per-query timeout bits of released clients free", () => {
@@ -4607,6 +4655,7 @@ describe("QwpEgressSession query details", () => {
       QWP_QUERY_FLAG_SKIP_ROWS,
       QWP_QUERY_FLAG_MAX_ROWS,
       QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
+      QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
     ];
     for (const bits of [capabilities, flags]) {
       let union = 0;
@@ -4634,6 +4683,7 @@ describe("QwpEgressSession query details", () => {
     expect(QWP_QUERY_FLAG_SKIP_ROWS).toBe(0x20);
     expect(QWP_QUERY_FLAG_MAX_ROWS).toBe(0x40);
     expect(QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP).toBe(0x80);
+    expect(QWP_QUERY_FLAG_OMIT_BINARY_VALUES).toBe(0x100);
   });
 
   it("reports the row count and statistics on a result's completion", async () => {
@@ -4753,6 +4803,89 @@ describe("QwpEgressSession query details", () => {
     await session.close();
   });
 
+  it("asks the server to leave the bytes of BINARY values out", async () => {
+    const { connection, session } = await openSession();
+    const empty = new Uint8Array(0);
+    const query = await session.query("select b from x", {
+      omitBinaryValues: true,
+      countRows: true,
+    });
+    // The flag carries no field of its own.
+    expect(
+      requestTail(connection.sent[0], query.requestId, "select b from x"),
+    ).toEqual([0x80 | QWP_QUERY_FLAG_COUNT_ROWS, 0x02]);
+    // The server sends each non-null value empty and a null as null, and adds
+    // no trailer for the flag.
+    connection.receive(
+      binaryResultBatch(query.requestId, [empty, null, empty]),
+    );
+    connection.receive(
+      resultEnd(query.requestId, 3n, 0n, (writer) => writeQwpVarint(writer, 3)),
+    );
+    const values: unknown[] = [];
+    for await (const batch of query) {
+      for (let row = 0; row < batch.rowCount; row++) {
+        values.push(batch.get(row, 0));
+      }
+    }
+    expect(values).toEqual([empty, null, empty]);
+    await expect(query.completion).resolves.toMatchObject({
+      kind: "result-end",
+      totalRows: 3n,
+      rowCount: 3n,
+    });
+
+    // The views read them the same way.
+    const viewed: unknown[] = [];
+    const views = await session.queryViews(
+      "select b from x",
+      (batch) => {
+        for (let row = 0; row < batch.rowCount; row++) {
+          viewed.push(batch.get(row, 0));
+        }
+      },
+      { omitBinaryValues: true },
+    );
+    expect(
+      requestTail(connection.sent[1], views.requestId, "select b from x"),
+    ).toEqual([0x80, 0x02]);
+    connection.receive(binaryResultBatch(views.requestId, [null, empty]));
+    connection.receive(resultEnd(views.requestId, 2n));
+    await expect(views.completion).resolves.toMatchObject({
+      kind: "result-end",
+      totalRows: 2n,
+    });
+    expect(viewed).toEqual([null, empty]);
+
+    // A query that does not ask is sent without the flag, and gets the bytes.
+    const plain = await session.query("select b from x");
+    expect(
+      requestTail(connection.sent[2], plain.requestId, "select b from x"),
+    ).toEqual([]);
+    connection.receive(
+      binaryResultBatch(plain.requestId, [Uint8Array.of(1, 2, 3), null]),
+    );
+    connection.receive(resultEnd(plain.requestId, 2n));
+    const bytes: unknown[] = [];
+    for await (const batch of plain) {
+      for (let row = 0; row < batch.rowCount; row++) {
+        bytes.push(batch.get(row, 0));
+      }
+    }
+    expect(bytes).toEqual([Uint8Array.of(1, 2, 3), null]);
+
+    // A statement ignores the flag.
+    const insert = await session.query("insert into x values (1)", {
+      omitBinaryValues: true,
+    });
+    connection.receive(execDone(insert.requestId));
+    await expect(insert.completion).resolves.toMatchObject({
+      kind: "exec-done",
+      rowsAffected: 1n,
+    });
+    await session.close();
+  });
+
   it("reports statistics on result views and on a statement's completion", async () => {
     const { connection, session } = await openSession();
     const views = await session.queryViews("select * from x", () => undefined, {
@@ -4771,7 +4904,7 @@ describe("QwpEgressSession query details", () => {
     // A statement ignores the row count and the window, and reports its
     // statistics on EXEC_DONE.
     const insert = await session.query("insert into x values (1)", {
-      ...ALL_REPORTS,
+      ...ALL_DETAILS,
       maxRows: 5,
     });
     connection.receive(
@@ -4904,7 +5037,7 @@ describe("QwpEgressSession query details", () => {
     for (const options of [
       { maxRows: 10 },
       { skipRows: 5 },
-      { ...ALL_REPORTS, skipRows: 1n, maxRows: 0 },
+      { ...ALL_DETAILS, skipRows: 1n, maxRows: 0 },
       // maxRows: 0 is a window on its own, unlike skipRows: 0 below: such a
       // server would stream every row of a query that asked for none.
       { maxRows: 0 },

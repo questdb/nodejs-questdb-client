@@ -292,7 +292,8 @@ column and row views.
 Query options `errorPosition`, `stats`, `countRows` and `designatedTimestamp`
 report where an error points in the SQL string, the query's timings, the size
 of the whole result and its designated timestamp column; `skipRows` and
-`maxRows` read it one page at a time. They need a server
+`maxRows` read it one page at a time; and `omitBinaryValues` leaves the bytes
+of BINARY values out, as `/exec` does. They need a server
 that advertises the `QUERY_DETAILS` capability; see the
 [QWP guide](https://github.com/questdb/nodejs-questdb-client/blob/main/QWP.md#error-positions-statistics-row-counts-and-paging).
 

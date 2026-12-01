@@ -179,6 +179,7 @@ const queryOptionsContract: QwpEgressQueryOptions = {
   stats: true,
   countRows: true,
   designatedTimestamp: true,
+  omitBinaryValues: true,
   skipRows: 100,
   maxRows: 50n,
 };

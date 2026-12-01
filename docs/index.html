@@ -315,7 +315,9 @@ client-wait times and JIT use to the completion as <code>stats</code>; <code>cou
 adds the size of the whole result as <code>rowCount</code>; and <code>designatedTimestamp: true</code>
 adds the index of the result's designated timestamp column as
 <code>designatedTimestamp</code>. <code>skipRows</code> and <code>maxRows</code> read a result one page at a time,
-like SQL <code>LIMIT</code>. These options need a server that
+like SQL <code>LIMIT</code>, and <code>omitBinaryValues: true</code> leaves the bytes of BINARY values
+out, as <code>/exec</code> does: each non-null value arrives empty. These options need a
+server that
 advertises the <code>QUERY_DETAILS</code> capability; see
 <a href="media/QWP.md#error-positions-statistics-row-counts-and-paging">QWP.md</a> for how older
 servers are handled.</p>

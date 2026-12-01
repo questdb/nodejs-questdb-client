@@ -37,6 +37,7 @@ import {
   QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
+  QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
@@ -1484,6 +1485,17 @@ describe("QWP egress codec", () => {
           ),
         ),
       ).toEqual([0xe0, 0x01, 2, 3]);
+      // Nor does the omission of BINARY values, whose 0x100 does the same.
+      expect(
+        afterBinds(
+          windowed(
+            QWP_QUERY_FLAG_OMIT_BINARY_VALUES |
+              QWP_QUERY_FLAG_SKIP_ROWS |
+              QWP_QUERY_FLAG_MAX_ROWS,
+            { skipRows: 2, maxRows: 3 },
+          ),
+        ),
+      ).toEqual([0xe0, 0x02, 2, 3]);
     });
 
     it("requires a row-window value exactly when its flag is set", () => {
@@ -1611,6 +1623,38 @@ describe("QWP egress codec", () => {
         },
       });
       expect(extreme).not.toHaveProperty("rowCount");
+    });
+
+    it("reads no trailer for the omission of BINARY values", () => {
+      // Only RESULT_BATCH changes: its BINARY values come empty.
+      for (const flags of [
+        QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
+        QWP_QUERY_FLAG_OMIT_BINARY_VALUES |
+          QWP_QUERY_FLAG_SKIP_ROWS |
+          QWP_QUERY_FLAG_MAX_ROWS,
+      ]) {
+        for (const frame of [resultEnd(), execDone(), queryError()]) {
+          expect(decodeQwpEgressMessageWithQueryFlags(frame, flags)).toEqual(
+            decodeQwpEgressMessage(frame),
+          );
+        }
+      }
+      // The trailers of the other flags keep their order around it.
+      expect(
+        decodeQwpEgressMessageWithQueryFlags(
+          resultEnd((writer) => {
+            writeQwpVarint(writer, 9);
+            writer.writeInt32(2);
+          }),
+          QWP_QUERY_FLAG_COUNT_ROWS |
+            QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP |
+            QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
+        ),
+      ).toMatchObject({
+        kind: "result-end",
+        rowCount: 9n,
+        designatedTimestamp: 2,
+      });
     });
 
     it("decodes the RESULT_END designated timestamp after the other trailers", () => {
@@ -1839,6 +1883,17 @@ describe("QWP egress codec", () => {
           resultEnd((writer) => writer.writeInt32(1).writeUint8(0)),
           QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
           /RESULT_END has 1 unexpected trailing byte/,
+        ],
+        // the omission of BINARY values asks for no trailer
+        [
+          resultEnd((writer) => writer.writeInt32(1)),
+          QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
+          /RESULT_END has 4 unexpected trailing byte/,
+        ],
+        [
+          execDone((writer) => writer.writeUint8(0)),
+          QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
+          /EXEC_DONE has 1 unexpected trailing byte/,
         ],
       ];
       for (const [frame, queryFlags, error] of cases) {
