@@ -21,6 +21,10 @@ import {
   assertNoQwpIngressRouting,
 } from "../../client-core/src/_qwp/_internal/option-sections";
 import { validateQwpInitialConnectMode } from "../../client-core/src/_qwp/_internal/reconnecting-ingress-connection";
+import {
+  assertNoQwpOwnedByHeaderConflict,
+  validateQwpOwnedBy,
+} from "../../client-core/src/_qwp/owned-by";
 import type { QwpNodeIngressOptions, QwpNodeUdpOptions } from "./qwp";
 
 /**
@@ -30,12 +34,24 @@ import type { QwpNodeIngressOptions, QwpNodeUdpOptions } from "./qwp";
  */
 const qwpConnectStrings = new WeakMap<SenderOptions, string>();
 
-/** @ignore Ingress options resolved from a ws/wss connect string. */
+/** @ignore Resolved ingress options, retaining the connect string's owned_by. */
 const qwpConfigs = new WeakMap<SenderOptions, QwpNodeIngressOptions>();
 
-/** @ignore Returns the QWP ingress options these options resolved to. */
+/** @ignore Applies the current owner and headers when a Sender takes its options. */
 function qwpConfig(options: SenderOptions): QwpNodeIngressOptions | undefined {
-  return qwpConfigs.get(options);
+  const parsed = qwpConfigs.get(options);
+  if (!parsed) return undefined;
+  const { ownedBy, headers } = options.qwp?.webSocket ?? {};
+  // validateQwpExtraOptions() checks a typed owner against these headers. The
+  // connect string's owner is checked here, under the key the caller wrote.
+  if (ownedBy === undefined) {
+    assertNoQwpOwnedByHeaderConflict(parsed.ownedBy, headers, "owned_by");
+  }
+  return {
+    ...parsed,
+    ownedBy: ownedBy ?? parsed.ownedBy,
+    headers: headers && { ...headers },
+  };
 }
 
 /**
@@ -93,21 +109,31 @@ export function selectQwpSchemeAgent(
   return undefined;
 }
 
-function resolveQwpConfig(
-  options: SenderOptions,
-  configString: string,
-): QwpNodeIngressOptions {
+function parseQwpConfig(options: SenderOptions, configString: string): void {
   // qwp.webSocket is a Sender's whole typed ingress section. The agent and the
   // authorization are cluster settings the resolver checks against the
   // string's own TLS and credential keys, and failoverUrls replaces the
   // endpoints `addr` resolved to, so those three are routed apart.
+  const webSocket = options.qwp?.webSocket;
   const {
     agent: configuredAgent,
     authorization,
     failoverUrls,
+    ownedBy,
+    headers: inputHeaders,
     ...ingressOverrides
-  } = options.qwp?.webSocket ?? {};
-  const logger = options.log ?? options.qwp?.webSocket?.log ?? log;
+  } = webSocket ?? {};
+  const logger = options.log ?? webSocket?.log ?? log;
+  const headers = inputHeaders && { ...inputHeaders };
+  // SenderOptions remains editable until a Sender takes it. Give this parse
+  // its own override and header map: the caller can reuse theirs immediately
+  // with credentials for a different endpoint, even before the first connect.
+  if (options.qwp) {
+    options.qwp = {
+      ...options.qwp,
+      webSocket: webSocket && { ...webSocket, ownedBy, headers },
+    };
+  }
   // A Sender is ingress-only, so the egress and pool sections this string may
   // configure have nothing to act on. One connect string is meant to serve both
   // entry points, so this is not an error -- but it was applied to nothing
@@ -132,6 +158,13 @@ function resolveQwpConfig(
       log: logger,
     },
   });
+  // The constructor's validateQwpExtraOptions() has checked a typed owner
+  // against these headers; check the string's owner now as well, under its
+  // key. Keep it in the cache so qwpConfig() can apply or remove a typed
+  // override without reparsing.
+  if (ownedBy === undefined) {
+    assertNoQwpOwnedByHeaderConflict(resolved.ownedBy, headers, "owned_by");
+  }
   const ingress =
     failoverUrls === undefined ? resolved : { ...resolved, failoverUrls };
   // These endpoints arrive after the QWP schema has finished, so they are the
@@ -140,7 +173,7 @@ function resolveQwpConfig(
   // socket; the failover factory enforces the same rule, but reporting it here
   // names the option while the sender is still being built.
   assertUniformQwpEndpointScheme(ingress.url, ingress.failoverUrls);
-  return ingress;
+  qwpConfigs.set(options, ingress);
 }
 
 const HTTP_PORT = 9000;
@@ -173,6 +206,13 @@ type QwpExtraOptions = {
    * win when both forms set the same option -- `initialConnectMode` over
    * `initial_connect_retry`, for example. A `log` here is used when no
    * top-level logger is supplied.
+   *
+   * With a connect string, the `headers` object passed here is copied when
+   * the options are created, and the Sender copies `headers` again when it is
+   * built: later edits do not reach that Sender, reconnects included. The
+   * Sender reads `headers` and `ownedBy` from `SenderOptions.qwp.webSocket` as
+   * it stands when the Sender is built, and every other value as it stood when
+   * the options were created.
    */
   webSocket?: Omit<QwpNodeIngressOptions, "url">;
   /**
@@ -446,7 +486,7 @@ class SenderOptions {
     if (connectString !== undefined) {
       // Resolve now rather than at Sender construction so a bad key still
       // fails here, where every other connect-string error is raised.
-      qwpConfigs.set(this, resolveQwpConfig(this, connectString));
+      parseQwpConfig(this, connectString);
     }
   }
 
@@ -601,11 +641,11 @@ export function validateQwpExtraOptions(
     "qwp.webSocket.",
     "a Sender has no query side for it to route",
   );
-  // The shared resolver checks both of these too, but in the pooled client's
-  // terms: it reported a url as an `ingress.url` that belongs under
-  // `cluster.url`, options a Sender does not have. Checked here, the message
-  // names what the caller wrote. A programmatic Sender replaced the url
-  // without a word.
+  // The shared resolver checks these too, but in the pooled client's terms:
+  // it reported a url as an `ingress.url` that belongs under `cluster.url`,
+  // and an owner as `ingress.ownedBy`, options a Sender does not have. Checked
+  // here, the message names what the caller wrote. A programmatic Sender
+  // replaced the url without a word.
   if ((options.webSocket as { url?: unknown } | undefined)?.url !== undefined) {
     throw new TypeError(
       "qwp.webSocket.url is not a Sender option: the connect string's addr, or host and port, set the endpoint; list further endpoints in qwp.webSocket.failoverUrls",
@@ -614,6 +654,13 @@ export function validateQwpExtraOptions(
   validateQwpInitialConnectMode(
     options.webSocket?.initialConnectMode,
     "qwp.webSocket.initialConnectMode",
+  );
+  validateQwpOwnedBy(options.webSocket?.ownedBy, "qwp.webSocket.ownedBy");
+  // createQwpNodeSender() checks this too, but would name the option `ownedBy`.
+  assertNoQwpOwnedByHeaderConflict(
+    options.webSocket?.ownedBy,
+    options.webSocket?.headers,
+    "qwp.webSocket.ownedBy",
   );
   // Same check the top-level logger gets, for the same reason. A QWP sender
   // contains every log call in a try/catch -- the sink is the thing that

@@ -4,8 +4,8 @@
  */
 // The shared protocol barrel plus the browser runtime adapter. The adapter is
 // re-exported by name rather than with `export *` because qwp.ts also exports
-// internal helpers: the ingress-session and connection factories behind its
-// senders and a raw WebSocket connector for tests.
+// internal helpers for tests: ingress-session and connection factories and a
+// raw WebSocket connector.
 export * from "../../client-core/src/qwp";
 export {
   QwpBrowserSessionBootstrapError,

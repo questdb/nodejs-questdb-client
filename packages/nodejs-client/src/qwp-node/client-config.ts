@@ -39,6 +39,10 @@ import {
   QWP_MAX_SEGMENT_BYTES,
   QWP_SF_DEFAULTS,
 } from "./file-replay-store";
+import {
+  assertNoQwpOwnedByHeaderConflict,
+  validateQwpOwnedBy,
+} from "../../../client-core/src/_qwp/owned-by";
 import type { QwpIngressSessionOptions } from "../../../client-core/src/_qwp/ingress-session";
 import type { QwpSenderOptions } from "../../../client-core/src/_qwp/sender";
 import {
@@ -113,6 +117,7 @@ export const QWP_SUPPORTED_CONFIG_KEYS: ReadonlySet<string> = new Set([
   "reconnect_max_backoff_millis",
   "reconnect_max_duration_millis",
   "request_durable_ack",
+  "owned_by",
   "sf_append_deadline_millis",
   "sf_dir",
   "sf_durability",
@@ -348,6 +353,7 @@ export function resolveQwpNodeClientConfig(
   const {
     storeAndForward: typedStoreAndForward,
     reconnect: typedIngressReconnect,
+    ownedBy: typedOwner,
     ...ingressOverrides
   } = extraOptions.ingress ?? {};
   const { reconnect: typedEgressReconnect, ...egressOverrides } =
@@ -507,6 +513,8 @@ export function resolveQwpNodeClientConfig(
     "replica",
   ] as const) as QwpTarget | undefined;
   const zone = value("zone");
+  // Validate the key even when a typed owner overrides it.
+  const configuredOwner = validateQwpOwnedBy(value("owned_by"), "owned_by");
   const ingress: NonNullable<QwpNodeClientOptions["ingress"]> = {
     // The keepalive does not request durable ACKs: it is carried as set and
     // ignored without them, as in the Java and Rust clients.
@@ -514,6 +522,9 @@ export function resolveQwpNodeClientConfig(
       value("request_durable_ack"),
       "request_durable_ack",
     ),
+    // Ingress only, as in the Java client: a query session creates nothing,
+    // and /read/v1 is never asked to name an owner.
+    ownedBy: typedOwner === undefined ? configuredOwner : typedOwner,
     storeAndForward,
     senderId: validateSenderId(value("sender_id") ?? QWP_DEFAULT_SENDER_ID),
     ...buffering,
@@ -542,6 +553,15 @@ export function resolveQwpNodeClientConfig(
     ...egressSession,
     ...definedOnly(egressOverrides),
   };
+  // Checked here, where the owner is still known to come from the key, so the
+  // message names it; normalizeQwpNodeClientOptions() checks a typed owner.
+  if (typedOwner === undefined) {
+    assertNoQwpOwnedByHeaderConflict(
+      configuredOwner,
+      qwpIngressHeaders({ cluster, ingress }),
+      "owned_by",
+    );
+  }
 
   return { cluster, ingress, egress, pool, lazyConnect };
 }
@@ -1124,6 +1144,17 @@ export function normalizeQwpNodeClientOptions(
     initialConnectMode,
     "ingress.initialConnectMode",
   );
+  // Checked here, as the mode above is, so a pooled client reports it when it
+  // is created rather than at its first sender's connect.
+  const ownedBy = validateQwpOwnedBy(
+    options.ingress?.ownedBy,
+    "ingress.ownedBy",
+  );
+  assertNoQwpOwnedByHeaderConflict(
+    ownedBy,
+    qwpIngressHeaders(options),
+    "ingress.ownedBy",
+  );
   if (!options.lazyConnect) return options;
   if (
     initialConnectMode !== undefined &&
@@ -1151,10 +1182,23 @@ export function normalizeQwpNodeClientOptions(
     // store-and-forward journal; see QwpIngressSession.connect().
     ingress: {
       ...options.ingress,
+      ownedBy,
       initialConnectMode: QWP_INITIAL_CONNECT_MODE.ASYNC,
     },
     pool: { ...options.pool, queryPoolMin: 0 },
   };
+}
+
+/**
+ * The headers a pooled client's ingress ends up with: resolveQwpNodeClientSides()
+ * lets the ingress section's headers replace the cluster's, not merge.
+ */
+function qwpIngressHeaders(
+  options: Pick<QwpNodeClientOptions, "cluster" | "ingress">,
+): Readonly<Record<string, string>> | undefined {
+  return options.ingress?.headers !== undefined
+    ? options.ingress.headers
+    : options.cluster?.headers;
 }
 
 /** The sections of the pooled client's options and of its overrides. */
@@ -1206,6 +1250,8 @@ export function resolveQwpNodeClientSides(options: QwpNodeClientOptions): {
   const ingress: QwpNodeIngressOptions = {
     ...shared,
     ...definedOnly(options.ingress),
+    // Typed options may expose the owner through a prototype getter.
+    ownedBy: options.ingress?.ownedBy,
     url: routed(url, "write/v4"),
     failoverUrls: failoverUrls?.map((endpoint) => routed(endpoint, "write/v4")),
   };

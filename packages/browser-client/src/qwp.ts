@@ -1,9 +1,9 @@
 // Browser WebSocket and authentication adapter over the browser-safe QWP
 // protocol/session APIs. The package root (index.ts) re-exports its public
-// names; connectQwpBrowserIngress() and createQwpBrowserConnectionFactory() are
-// exported for the senders and tests, and connectQwpBrowserWebSocket() for
-// tests only. A line comment, not a doc comment: declaration bundling would
-// attach a doc comment here to the first public declaration that follows it.
+// names; connectQwpBrowserIngress(), createQwpBrowserConnectionFactory() and
+// connectQwpBrowserWebSocket() are exported for tests only. A line comment, not
+// a doc comment: declaration bundling would attach a doc comment here to the
+// first public declaration that follows it.
 export * from "../../client-core/src/qwp";
 
 import {
@@ -47,6 +47,7 @@ import {
   QWP_AUTHORIZATION_WEBSOCKET_PROTOCOL_PREFIX,
   qwpBrowserWebSocketProtocols,
 } from "../../client-core/src/_qwp/_core/durable-ack";
+import { validateQwpOwnedBy } from "../../client-core/src/_qwp/owned-by";
 import {
   QwpDurableAckUnavailableError,
   QwpRoutingOptions,
@@ -496,10 +497,14 @@ function serviceAccountSql(serviceAccount: string | undefined): string {
 const QWP_BROWSER_HANDSHAKE_PARAM = "qwp_browser_handshake";
 const QWP_ACCEPT_ENCODING_PARAM = "qwp_accept_encoding";
 const QWP_MAX_BATCH_ROWS_PARAM = "qwp_max_batch_rows";
+/** The browser carrier of `X-QWP-Owned-By`, which a browser cannot set. */
+const QWP_OWNED_BY_PARAM = "qwp_owned_by";
+/** The upgrade parameters this client adds, none of which REST reads. */
 const QWP_NEGOTIATION_PARAMS = [
   QWP_BROWSER_HANDSHAKE_PARAM,
   QWP_ACCEPT_ENCODING_PARAM,
   QWP_MAX_BATCH_ROWS_PARAM,
+  QWP_OWNED_BY_PARAM,
 ] as const;
 
 function defaultBootstrapUrl(endpoint: string | URL): URL {
@@ -641,6 +646,25 @@ export interface QwpBrowserIngressOptions
    */
   requestDurableAck?: boolean;
   /**
+   * Names the owner of the tables and columns this sender auto-creates, the
+   * way `OWNED BY` does in SQL: QuestDB Enterprise grants them to this user,
+   * group or service account instead of the authenticated principal. A
+   * principal may name itself or one of its groups. An external user, such as
+   * one authenticated with an OpenID Connect token, cannot own anything
+   * itself, so it must name one of its groups to have tables or columns
+   * auto-created at all.
+   *
+   * A browser cannot set the `X-QWP-Owned-By` upgrade header, so the owner
+   * travels in the `qwp_owned_by` URL parameter of every `/write/v4` upgrade.
+   * Nor can it read the upgrade response, so unlike Node.js it cannot confirm
+   * that the server set the owner. An older server ignores the parameter and
+   * applies its existing ownership rules; a successful upgrade does not mean
+   * an external user can auto-create a table. A server that refuses the owner
+   * fails the upgrade as an opaque `QwpUpgradeError`. Needs QuestDB Enterprise
+   * with access control enabled.
+   */
+  ownedBy?: string;
+  /**
    * Time allowed for the optional ingress SERVER_INFO message. Defaults to
    * 250ms; zero disables the initial wait while retaining late negotiation.
    * Capped at 2,147,483,647ms (the host timer ceiling); a larger value throws
@@ -716,7 +740,7 @@ interface QwpResolvedBrowserClientOptions {
 type QwpBrowserIngressConnectionOptions = QwpBrowserWebSocketOptions &
   Pick<
     QwpBrowserIngressOptions,
-    "requestDurableAck" | "ingressNegotiationTimeoutMs"
+    "requestDurableAck" | "ingressNegotiationTimeoutMs" | "ownedBy"
   >;
 
 const DEFAULT_BROWSER_CONNECT_TIMEOUT_MS = 15_000;
@@ -756,18 +780,15 @@ function composeBrowserAbortSignals(
  * connections. Tests use it to drive the upgrade directly.
  */
 export function connectQwpBrowserWebSocket(
-  options: QwpBrowserWebSocketOptions &
-    Pick<
-      QwpBrowserIngressOptions,
-      "requestDurableAck" | "ingressNegotiationTimeoutMs"
-    >,
+  options: QwpBrowserIngressConnectionOptions,
 ): Promise<QwpBinaryConnection> {
   validateBrowserAuthOptions(options);
+  const ownedBy = validateQwpOwnedBy(options.ownedBy);
   return createQwpFailoverConnectionFactory(
     options.url,
     options.failoverUrls,
     (endpoint, signal) =>
-      connectQwpBrowserRawEndpoint(options, endpoint, signal),
+      connectQwpBrowserRawEndpoint(options, endpoint, ownedBy, signal),
   )();
 }
 
@@ -775,22 +796,28 @@ export function connectQwpBrowserWebSocket(
  * Creates a stateful browser ingress endpoint walker suitable for session
  * reconnects.
  *
- * @internal The connection factory behind createQwpBrowserSender(). The
- * package root does not export it.
+ * @internal Builds the connection factory a sender's session uses, for tests
+ * that drive it without a sender. createQwpBrowserSender() does not call it:
+ * the sender captures `ownedBy` once, when it is created. The package root
+ * does not export it.
  */
 export function createQwpBrowserConnectionFactory(
-  options: QwpBrowserWebSocketOptions &
-    Pick<
-      QwpBrowserIngressOptions,
-      "requestDurableAck" | "ingressNegotiationTimeoutMs"
-    >,
+  options: QwpBrowserIngressConnectionOptions,
+): QwpConnectionFactory {
+  return browserIngressFactory(options, options.ownedBy);
+}
+
+function browserIngressFactory(
+  options: QwpBrowserIngressConnectionOptions,
+  owner: string | undefined,
 ): QwpConnectionFactory {
   validateBrowserAuthOptions(options);
+  const ownedBy = validateQwpOwnedBy(owner);
   return createQwpFailoverConnectionFactory(
     options.url,
     options.failoverUrls,
     (endpoint, signal) =>
-      connectQwpBrowserIngressEndpoint(options, endpoint, signal),
+      connectQwpBrowserIngressEndpoint(options, endpoint, ownedBy, signal),
   );
 }
 
@@ -948,6 +975,21 @@ function browserNegotiationUrl(
 }
 
 /**
+ * The `/write/v4` endpoint with the `qwp_owned_by` parameter that names
+ * `ownedBy`, URL-encoded as UTF-8, or the endpoint itself when it names no
+ * owner. QuestDB reads the parameter only from an upgrade that carries no
+ * `X-QWP-Owned-By` header, which no browser upgrade can.
+ */
+function browserOwnedByUrl(
+  endpoint: string | URL,
+  ownedBy: string | undefined,
+): string | URL {
+  return ownedBy === undefined
+    ? endpoint
+    : browserNegotiationUrl(endpoint, QWP_OWNED_BY_PARAM, ownedBy);
+}
+
+/**
  * Reads the upgrade's own durable-ACK signal.
  *
  * The subprotocol echo confirms that the server speaks the browser durable-ACK
@@ -993,6 +1035,7 @@ function closeFailedIngressNegotiation(connection: QwpBinaryConnection): void {
 function connectQwpBrowserRawEndpoint(
   options: QwpBrowserIngressConnectionOptions,
   endpoint: string | URL,
+  ownedBy: string | undefined,
   signal?: AbortSignal,
 ): Promise<QwpBinaryConnection> {
   // Durable raw ingress needs both browser-visible negotiation signals: the
@@ -1004,9 +1047,10 @@ function connectQwpBrowserRawEndpoint(
   // callback rejected an unusable option only after a WebSocket had been
   // opened for it.
   const negotiationTimeoutMs = ingressNegotiationTimeoutMs(options);
+  const ownedByEndpoint = browserOwnedByUrl(endpoint, ownedBy);
   const requestEndpoint = requestDurableAck
-    ? browserNegotiationUrl(endpoint, QWP_BROWSER_HANDSHAKE_PARAM, "v1")
-    : endpoint;
+    ? browserNegotiationUrl(ownedByEndpoint, QWP_BROWSER_HANDSHAKE_PARAM, "v1")
+    : ownedByEndpoint;
   return connectQwpBrowserEndpoint(
     options,
     endpoint,
@@ -1167,13 +1211,18 @@ function ingressNegotiationTimeoutMs(
 async function connectQwpBrowserIngressEndpoint(
   options: QwpBrowserIngressConnectionOptions,
   endpoint: string | URL,
+  ownedBy: string | undefined,
   signal?: AbortSignal,
 ): Promise<QwpBinaryConnection> {
   const timeoutMs = ingressNegotiationTimeoutMs(options);
   return connectQwpBrowserEndpoint(
     options,
     endpoint,
-    browserNegotiationUrl(endpoint, QWP_BROWSER_HANDSHAKE_PARAM, "v1"),
+    browserNegotiationUrl(
+      browserOwnedByUrl(endpoint, ownedBy),
+      QWP_BROWSER_HANDSHAKE_PARAM,
+      "v1",
+    ),
     options.requestDurableAck === true,
     signal,
     (selectedProtocol) =>
@@ -1238,13 +1287,23 @@ function connectQwpBrowserEgressEndpoint(
 /**
  * Opens a browser WebSocket and starts an ingress ACK/NACK session.
  *
- * @internal The session factory behind createQwpBrowserSender(). The package
- * root does not export it: applications publish through a sender, as in the
- * Java, Rust and Python clients.
+ * @internal Opens the session a sender opens, for tests that drive it without
+ * a sender. createQwpBrowserSender() does not call it: the sender captures
+ * `ownedBy` once, when it is created, and calls the shared implementation
+ * directly. The package root does not export it: applications publish
+ * through a sender, as in the Java, Rust and Python clients.
  */
 export async function connectQwpBrowserIngress(
   options: QwpBrowserIngressOptions,
   /** Cancels a first connect still negotiating; see QwpIngressSession.connect. */
+  signal?: AbortSignal,
+): Promise<QwpIngressSession> {
+  return openBrowserIngress(options, options.ownedBy, signal);
+}
+
+async function openBrowserIngress(
+  options: QwpBrowserIngressOptions,
+  ownedBy: string | undefined,
   signal?: AbortSignal,
 ): Promise<QwpIngressSession> {
   const effectiveSessionOptions: QwpIngressSessionOptions = {
@@ -1257,7 +1316,7 @@ export async function connectQwpBrowserIngress(
     ),
   };
   return QwpIngressSession.connect(
-    createQwpBrowserConnectionFactory(options),
+    browserIngressFactory(options, ownedBy),
     effectiveSessionOptions,
     signal,
   );
@@ -1276,8 +1335,10 @@ export function createQwpBrowserSender(
   // The sender connects lazily; without this a bad `auth` would surface only
   // from the first connect() or flush().
   validateBrowserAuthOptions(options);
+  // Bind the owner before the first lazy connect, not on each replay attempt.
+  const ownedBy = validateQwpOwnedBy(options.ownedBy);
   return createQwpSender(
-    (signal) => connectQwpBrowserIngress(options, signal),
+    (signal) => openBrowserIngress(options, ownedBy, signal),
     options,
   );
 }
@@ -1379,6 +1440,7 @@ function resolveQwpBrowserClientOptions(
   const ingress: QwpBrowserIngressOptions = {
     ...shared,
     ...options.ingress,
+    ownedBy: options.ingress?.ownedBy,
     url: browserClusterEndpoint(url, "write/v4"),
     failoverUrls: failoverUrls?.map((endpoint) =>
       browserClusterEndpoint(endpoint, "write/v4"),
@@ -1401,6 +1463,7 @@ function resolveQwpBrowserClientOptions(
   // `auth` only here.
   validateBrowserAuthOptions(ingress);
   validateBrowserAuthOptions(egress);
+  validateQwpOwnedBy(ingress.ownedBy, "ingress.ownedBy");
   return { ingress, egress, pool: options.pool };
 }
 
