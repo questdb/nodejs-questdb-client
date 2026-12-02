@@ -9928,6 +9928,141 @@ describe("QWP egress reconnect and replay", () => {
     await session.close();
   });
 
+  describe("endpoints that negotiated different QWP versions", () => {
+    // A rolling upgrade: the client asks every endpoint for version 2, and a
+    // node still on a release that speaks only version 1 negotiates 1. Each
+    // frame carries the version its connection negotiated, and the session
+    // checks it against that connection's SERVER_INFO, so a failover between
+    // the two has to move the check to the replacement's version.
+
+    /** Stamps `frame` with the QWP version its connection negotiated. */
+    function atVersion(frame: Uint8Array, version: number): Uint8Array {
+      frame[4] = version; // the byte after the four-byte magic
+      return frame;
+    }
+
+    /**
+     * A session over `primary`, which negotiates `primaryVersion`, that fails
+     * over to `secondary`, which negotiates `secondaryVersion`, through the
+     * endpoint walker both runtimes use. Each node serves one connection: the
+     * one that goes away is down for its upgrade, so a session that cannot
+     * use the replacement runs out of endpoints instead of waiting.
+     */
+    async function versionedFailoverSession(
+      primaryVersion: number,
+      secondaryVersion: number,
+    ) {
+      const versions: Record<string, number> = {
+        primary: primaryVersion,
+        secondary: secondaryVersion,
+      };
+      const connections = new Map<string, FakeConnection>();
+      const resets: bigint[] = [];
+      const factory = createQwpEgressFailoverConnectionFactory(
+        "primary",
+        ["secondary"],
+        async (endpoint) => {
+          const name = String(endpoint);
+          if (connections.has(name)) {
+            throw new QwpUpgradeError(`${name} is down`, {
+              kind: QWP_UPGRADE_ERROR_KIND.TRANSPORT,
+              retryable: true,
+              tryNextEndpoint: true,
+            });
+          }
+          const connection = new FakeConnection(name);
+          connections.set(name, connection);
+          connection.receive(atVersion(serverInfo(name), versions[name]));
+          return connection;
+        },
+        {},
+        100,
+      );
+      const session = await connectQwpEgressSession(factory, {
+        reconnect: {
+          failoverMaxAttempts: 1,
+          failoverBackoffInitialMs: 0,
+          failoverBackoffMaxMs: 0,
+        },
+        onFailoverReset: (event) => void resets.push(event.requestId),
+      });
+      return { session, connections, resets };
+    }
+
+    it.each([
+      [2, 1],
+      [1, 2],
+    ] as const)(
+      "replays a query from a version %i endpoint on a version %i one",
+      async (from, to) => {
+        const { session, connections, resets } = await versionedFailoverSession(
+          from,
+          to,
+        );
+        expect(session.serverInfo?.version).toBe(from);
+        expect(session.handshake.qwpVersion).toBe(from);
+        const query = await session.query("select 1");
+        const primary = connections.get("primary")!;
+        // The old connection's last frame arrives, at its version, just
+        // before the connection is lost.
+        primary.receive(atVersion(emptyResultBatch(query.requestId), from));
+        primary.drop();
+
+        await vi.waitFor(() =>
+          expect(connections.get("secondary")?.sent).toEqual(primary.sent),
+        );
+        const secondary = connections.get("secondary")!;
+        secondary.receive(atVersion(emptyResultBatch(query.requestId), to));
+        secondary.receive(atVersion(resultEnd(query.requestId), to));
+        await expect(query.completion).resolves.toMatchObject({
+          kind: "result-end",
+          version: to,
+        });
+        expect(resets).toEqual([query.requestId]);
+        expect(session.serverInfo?.version).toBe(to);
+        expect(session.handshake.qwpVersion).toBe(to);
+        await session.close();
+      },
+    );
+
+    it.each([
+      [2, 1],
+      [1, 2],
+    ] as const)(
+      "moves an idle session from a version %i endpoint to a version %i one",
+      async (from, to) => {
+        const { session, connections } = await versionedFailoverSession(
+          from,
+          to,
+        );
+        const first = await session.query("select 1");
+        const primary = connections.get("primary")!;
+        primary.receive(atVersion(resultEnd(first.requestId), from));
+        // The node goes away right behind its last terminal response.
+        primary.drop();
+        await expect(first.completion).resolves.toMatchObject({
+          kind: "result-end",
+          version: from,
+        });
+        await vi.waitFor(() => expect(session.serverInfo?.version).toBe(to));
+
+        const next = await session.query("select 2");
+        await vi.waitFor(() =>
+          expect(connections.get("secondary")?.sent).toHaveLength(1),
+        );
+        connections
+          .get("secondary")!
+          .receive(atVersion(resultEnd(next.requestId), to));
+        await expect(next.completion).resolves.toMatchObject({
+          kind: "result-end",
+          version: to,
+        });
+        expect(session.handshake.qwpVersion).toBe(to);
+        await session.close();
+      },
+    );
+  });
+
   describe("query timeouts and drains across a lost connection", () => {
     /**
      * A session over `primary` whose replacement connection is held back
