@@ -717,6 +717,29 @@ The same option is supported by `Sender.fromEnv({ jwk })` and the
 other than TCP/TCPS. A key that is incomplete or not a P-256 key pair is
 rejected when the sender is created.
 
+### Custom logging example
+
+By default, the built-in logger outputs `info`, `warn`, and `error` messages and ignores `debug` logs. To enable `debug` output or route logs to your own logger, pass a `log` function via `extraOptions`:
+
+```typescript
+import { Sender, type Logger } from "@questdb/nodejs-client";
+
+const debugLogger: Logger = (level, message) => {
+  console[level](`[questdb:${level}]`, message);
+};
+
+async function run() {
+  const sender = await Sender.fromConfig("http::addr=127.0.0.1:9000", {
+    log: debugLogger,
+  });
+  await sender.table("trades").symbol("symbol", "ETH-USD").floatColumn("price", 2615.54).atNow();
+  await sender.flush();
+  await sender.close();
+}
+
+run().catch(console.error);
+```
+
 ### Array usage example
 
 ```typescript
