@@ -14311,7 +14311,11 @@ describe("QWP Node file replay store", () => {
       maxBytes: segmentFileSize,
       maxSegmentBytes: 1,
       backpressurePolicy: QWP_SF_BACKPRESSURE_POLICY.WAIT,
-      appendDeadlineMs: 250,
+      // Only bounds a regression in which the ACK never releases the append.
+      // Releasing it trims the segment, which fsyncs the ACK watermark, the
+      // manifest and the directory twice under any durability; on a loaded CI
+      // runner that outlasted a 250 ms deadline.
+      appendDeadlineMs: 5_000,
     });
     await store.load();
     // No appendSymbolDictionary() anywhere: the first reservation must not
@@ -14335,7 +14339,7 @@ describe("QWP Node file replay store", () => {
     await expect(blocked).resolves.toBeUndefined();
     expect(store.metrics.totalAppendTimeouts).toBe(0);
     await store.close();
-  });
+  }, 15_000);
 
   it("does not wait on a non-retryable append invariant", async () => {
     const directory = await trackedDirectory();
