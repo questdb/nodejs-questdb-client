@@ -6,12 +6,16 @@ export const QWP_MAGIC = 0x31505751;
  */
 export const QWP_VERSION = 1;
 /**
- * The highest QWP version this client asks the query endpoint for. Version 2
+ * The highest QWP version this client asks the query endpoint for. Version 3
  * adds the INTERVAL and NULL result column types; a server that speaks only
  * version 1 negotiates that, and fails a query whose result has a column of
  * either type.
+ *
+ * The client does not speak version 2: QuestDB 9.4.0 to 9.4.2 and QuestDB
+ * Enterprise 3.3.0 to 3.3.1 negotiate it for an earlier query wire format,
+ * which the client would misread, so it fails to connect to them.
  */
-export const QWP_EGRESS_MAX_VERSION = 2;
+export const QWP_EGRESS_MAX_VERSION = 3;
 export const QWP_HEADER_SIZE = 12;
 
 export const QWP_FLAG_DEFER_COMMIT = 0x01;
@@ -46,12 +50,12 @@ export const QWP_COLUMN_TYPE = {
   BINARY: 0x17,
   IPV4: 0x18,
   /**
-   * Query results only, on a QWP version 2 connection: two int64 bounds, both
+   * Query results only, on a QWP version 3 connection: two int64 bounds, both
    * inclusive, in the unit of the column ({@link QWP_INTERVAL_UNIT}).
    */
   INTERVAL: 0x19,
   /**
-   * Query results only, on a QWP version 2 connection: the type of an untyped
+   * Query results only, on a QWP version 3 connection: the type of an untyped
    * NULL, such as the `NULL` and `NaN` literals, whose every value is NULL.
    * The column has no data on the wire.
    */

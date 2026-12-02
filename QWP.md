@@ -1770,12 +1770,13 @@ const session = await connectQwpBrowserEgress({
 
 ### INTERVAL and NULL result columns
 
-Query results carry INTERVAL and NULL columns from QWP version 2 on. The client
-asks for version 2: Node sends `X-QWP-Max-Version`, and browsers, which cannot set
+Query results carry INTERVAL and NULL columns from QWP version 3 on. The client
+asks for version 3: Node sends `X-QWP-Max-Version`, and browsers, which cannot set
 upgrade headers, the `qwp_max_version` URL parameter. The server answers with the
 highest version both speak, which every frame it sends carries, and
 `session.handshake.qwpVersion` reports it in both runtimes. Node's `maxVersion: 1`
-asks for version 1 alone.
+asks for version 1 alone; `maxVersion` takes only the versions queries speak, 1
+and 3.
 
 - An INTERVAL column, `QWP_COLUMN_TYPE.INTERVAL`, holds `{ lo, hi, unit }` values:
   two inclusive int64 bounds in the column's `intervalUnit`, which is
@@ -1788,7 +1789,15 @@ asks for version 1 alone.
   value is `null`, and the column carries no data on the wire.
 
 A server that speaks only version 1 fails a query whose result has a column of
-either type with a `QwpEgressQueryError`, as all servers did before version 2.
+either type with a `QwpEgressQueryError`, as all servers did before version 3.
+
+The client does not speak version 2. QuestDB 9.4.0 to 9.4.2 and QuestDB
+Enterprise 3.3.0 to 3.3.1 negotiate it on the query endpoint for an earlier wire
+format, which the client would misread, so it refuses them: a Node query
+connection fails at the upgrade with a `QwpVersionMismatchError` that asks to
+upgrade the server, and the endpoint walk moves on to the next endpoint. A
+browser, which learns the version from the `SERVER_INFO` frame, refuses a version
+2 frame there.
 
 ### Error positions, statistics, row counts and paging
 

@@ -58,6 +58,9 @@ async function readAndReplayServerInfo(
     if (result.done) {
       throw new QwpSendClosedError(await connection.closed);
     }
+    // Rejects a version this client does not speak, version 2 included, as
+    // the Node upgrade does: a browser, which cannot read X-QWP-Version,
+    // learns the version from this frame alone.
     const serverInfo = decodeQwpEgressMessage(result.value);
     if (serverInfo.kind !== "server-info") {
       throw new QwpProtocolError(

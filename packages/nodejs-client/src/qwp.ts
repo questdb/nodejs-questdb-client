@@ -24,6 +24,10 @@ import {
   type QwpEgressCompression,
 } from "../../client-core/src/_qwp/_core";
 import {
+  isQwpVersionSupported,
+  QWP_VERSION_2_RETIRED,
+} from "../../client-core/src/_qwp/_core/frame";
+import {
   openQwpWebSocket,
   QwpWebSocketConnectOptions,
   QwpWebSocketLike,
@@ -177,6 +181,22 @@ export { QwpOwnedByMismatchError } from "../../client-core/src/_qwp/owned-by";
  */
 const QWP_NODE_DEFAULT_CLIENT_ID = "typescript/5.0.0";
 
+/**
+ * Names the releases behind a version 2 answer, which the bare "unsupported
+ * version 2" leaves a puzzle for a client that asked for more.
+ */
+const QWP_VERSION_2_ADVICE =
+  "; QuestDB 9.4.0 to 9.4.2 and QuestDB Enterprise 3.3.0 to 3.3.1 speak this earlier version of the query protocol, upgrade the server";
+
+/**
+ * The server completed the WebSocket upgrade but negotiated a QWP version this
+ * client does not speak: one above the version the client asked for, or
+ * version 2, which QuestDB 9.4.0 to 9.4.2 and QuestDB Enterprise 3.3.0 to
+ * 3.3.1 negotiate on the query endpoint for an earlier wire format.
+ *
+ * Retryable, and the endpoint walk moves on to the next endpoint: a rolling
+ * upgrade can leave one node ahead of or behind its peers.
+ */
 export class QwpVersionMismatchError extends QwpUpgradeError {
   constructor(
     readonly serverVersion: number,
@@ -184,7 +204,12 @@ export class QwpVersionMismatchError extends QwpUpgradeError {
     url?: string | URL,
   ) {
     super(
-      `QWP server advertised unsupported version ${serverVersion} [client max=${clientMaxVersion}]`,
+      `QWP server advertised unsupported version ${serverVersion} [client max=${clientMaxVersion}]${
+        serverVersion === QWP_VERSION_2_RETIRED &&
+        clientMaxVersion > serverVersion
+          ? QWP_VERSION_2_ADVICE
+          : ""
+      }`,
       {
         kind: QWP_UPGRADE_ERROR_KIND.VERSION_MISMATCH,
         retryable: true,
@@ -346,6 +371,15 @@ function parseQwpVersion(headers: IncomingHttpHeaders | undefined): number {
   return Number.isSafeInteger(parsed) ? parsed : QWP_VERSION;
 }
 
+/** The QWP versions this client speaks up to `maxVersion`, in order. */
+function supportedQwpVersions(maxVersion: number): number[] {
+  const versions: number[] = [];
+  for (let version = QWP_VERSION; version <= maxVersion; version++) {
+    if (isQwpVersionSupported(version, maxVersion)) versions.push(version);
+  }
+  return versions;
+}
+
 function parseMaxBatchSize(
   headers: IncomingHttpHeaders | undefined,
 ): number | undefined {
@@ -381,9 +415,15 @@ export interface QwpNodeWebSocketOptions extends QwpWebSocketConnectOptions {
   clientId?: string;
   /**
    * The highest QWP version to ask the server for, sent in the
-   * `X-QWP-Max-Version` upgrade header. Ingress speaks only version 1; queries
-   * default to version 2, {@link QWP_EGRESS_MAX_VERSION}, whose results may
-   * carry INTERVAL and NULL columns.
+   * `X-QWP-Max-Version` upgrade header. Ingress speaks only version 1. Queries
+   * speak versions 1 and 3, and default to version 3,
+   * {@link QWP_EGRESS_MAX_VERSION}, whose results may carry INTERVAL and NULL
+   * columns.
+   *
+   * Neither side speaks version 2: QuestDB 9.4.0 to 9.4.2 and QuestDB
+   * Enterprise 3.3.0 to 3.3.1 negotiate it for an earlier query wire format,
+   * so a query connection to them fails with a
+   * {@link QwpVersionMismatchError}.
    */
   maxVersion?: number;
   /** Test hook; defaults to the Node-only `ws` implementation. */
@@ -796,15 +836,17 @@ function connectQwpNodeEndpoint(
     endpointUrl.protocol === "wss:",
   );
   const clientMaxVersion = options.maxVersion ?? highestVersion;
+  // The header names the highest version the client speaks, and it does not
+  // speak version 2: QuestDB 9.4.0 to 9.4.2 would answer a request for it in
+  // their earlier wire format, and later servers with version 1.
   if (
     !Number.isSafeInteger(clientMaxVersion) ||
-    clientMaxVersion < 1 ||
-    clientMaxVersion > highestVersion
+    !isQwpVersionSupported(clientMaxVersion, highestVersion)
   ) {
     return Promise.reject(
       qwpNonRetryable(
         new RangeError(
-          `maxVersion must be an integer between 1 and ${highestVersion}`,
+          `maxVersion must be ${supportedQwpVersions(highestVersion).join(" or ")}`,
         ),
       ),
     );
@@ -971,7 +1013,9 @@ function connectQwpNodeEndpoint(
     openingFailure,
     completeHandshake: () => {
       const qwpVersion = parseQwpVersion(upgradeHeaders);
-      if (qwpVersion < 1 || qwpVersion > clientMaxVersion) {
+      // Refused at once, before SERVER_INFO: a version 2 server sends its
+      // earlier wire format, which the client would misread.
+      if (!isQwpVersionSupported(qwpVersion, clientMaxVersion)) {
         throw new QwpVersionMismatchError(
           qwpVersion,
           clientMaxVersion,

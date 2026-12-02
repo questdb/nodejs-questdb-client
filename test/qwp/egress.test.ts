@@ -5151,7 +5151,7 @@ describe("QwpEgressSession query details", () => {
   );
 });
 
-/** A QWP frame of the given version, as a version 2 query connection gets. */
+/** A QWP frame of the given version, as a version 3 query connection gets. */
 function versionedFrame(
   payload: Uint8Array,
   version: number,
@@ -5173,7 +5173,7 @@ function versionedFrame(
 const isNullIntervalRow = (row: number): boolean => row % 3 === 1;
 
 /**
- * A first RESULT_BATCH of a version 2 connection, of three columns: LONG `x`
+ * A first RESULT_BATCH of a version 3 connection, of three columns: LONG `x`
  * holding the row number, NULL `n`, and INTERVAL `i` in `unit`, NULL in every
  * row `isNullIntervalRow()` names and from 10 times the row to that plus 9 in
  * the others.
@@ -5182,7 +5182,7 @@ function intervalAndNullBatch(
   rows: number,
   unit: number,
   requestId = 0n,
-  version = 2,
+  version = 3,
 ): Uint8Array {
   const payload = new QwpByteWriter();
   payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(requestId);
@@ -5239,13 +5239,13 @@ function resultBatchMessage(frame: Uint8Array) {
   return message;
 }
 
-describe("QWP version 2 result columns", () => {
+describe("QWP version 3 result columns", () => {
   it("decodes INTERVAL and NULL columns into values", () => {
     const rows = 7;
     const message = resultBatchMessage(
       intervalAndNullBatch(rows, QWP_INTERVAL_UNIT.NANOS),
     );
-    expect(message.version).toBe(2);
+    expect(message.version).toBe(3);
     const batch = new QwpResultBatchDecoder().decode(message);
 
     expect(batch.columns[0].values).toEqual([0n, 1n, 2n, 3n, 4n, 5n, 6n]);
@@ -5387,7 +5387,7 @@ describe("QWP version 2 result columns", () => {
     const message = resultBatchMessage(
       versionedFrame(
         truncated.subarray(QWP_HEADER_SIZE, truncated.length - 1),
-        2,
+        3,
         QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
         1,
       ),
@@ -5405,13 +5405,14 @@ describe("QWP version 2 result columns", () => {
       .writeUint8(QWP_EGRESS_MESSAGE.CACHE_RESET)
       .writeUint8(QWP_RESET_MASK_DICTIONARY)
       .toUint8Array();
-    expect(QWP_EGRESS_MAX_VERSION).toBe(2);
-    for (const version of [1, 2]) {
+    expect(QWP_EGRESS_MAX_VERSION).toBe(3);
+    for (const version of [1, 3]) {
       expect(
         decodeQwpEgressMessage(versionedFrame(payload, version)),
       ).toMatchObject({ kind: "cache-reset", version });
     }
-    for (const version of [0, 3, 255]) {
+    // Version 2 is the earlier wire format of QuestDB 9.4.0 to 9.4.2.
+    for (const version of [0, 2, 4, 255]) {
       expect(() =>
         decodeQwpEgressMessage(versionedFrame(payload, version)),
       ).toThrow(`unsupported QWP version ${version}`);
@@ -5419,18 +5420,20 @@ describe("QWP version 2 result columns", () => {
     expect(decodeQwpFrame(versionedFrame(payload, QWP_VERSION)).version).toBe(
       1,
     );
-    expect(() => decodeQwpFrame(versionedFrame(payload, 2))).toThrow(
-      "unsupported QWP version 2",
-    );
+    for (const version of [2, 3]) {
+      expect(() => decodeQwpFrame(versionedFrame(payload, version))).toThrow(
+        `unsupported QWP version ${version}`,
+      );
+    }
   });
 
-  it("streams INTERVAL and NULL columns on a version 2 session", async () => {
+  it("streams INTERVAL and NULL columns on a version 3 session", async () => {
     const connection = new FakeConnection();
     const session = createQwpEgressSession(connection);
     connection.receive(
-      versionedFrame(serverInfo().subarray(QWP_HEADER_SIZE), 2),
+      versionedFrame(serverInfo().subarray(QWP_HEADER_SIZE), 3),
     );
-    await expect(session.ready).resolves.toMatchObject({ version: 2 });
+    await expect(session.ready).resolves.toMatchObject({ version: 3 });
 
     const query = await session.query("select x, null n, i from t");
     connection.receive(
@@ -5439,7 +5442,7 @@ describe("QWP version 2 result columns", () => {
     connection.receive(
       versionedFrame(
         resultEnd(query.requestId, 4n).subarray(QWP_HEADER_SIZE),
-        2,
+        3,
       ),
     );
     const values: (readonly QwpResultValue[])[] = [];
@@ -5453,15 +5456,15 @@ describe("QWP version 2 result columns", () => {
     );
     await expect(query.completion).resolves.toMatchObject({
       kind: "result-end",
-      version: 2,
+      version: 3,
     });
     await session.close();
   });
 
   it("fails a session whose frame leaves the version it negotiated", async () => {
     for (const [serverInfoVersion, batchVersion] of [
-      [2, 1],
-      [1, 2],
+      [3, 1],
+      [1, 3],
     ]) {
       const connection = new FakeConnection();
       const session = createQwpEgressSession(connection);
@@ -5493,5 +5496,53 @@ describe("QWP version 2 result columns", () => {
       );
       await session.close();
     }
+  });
+
+  it("fails a session whose frame carries version 2 as unsupported, not as a mismatch", async () => {
+    // Version 2 is no version the client speaks, whatever the connection
+    // negotiated: it is the earlier wire format of QuestDB 9.4.0 to 9.4.2.
+    for (const serverInfoVersion of [1, 3]) {
+      const connection = new FakeConnection();
+      const session = createQwpEgressSession(connection);
+      connection.receive(
+        versionedFrame(
+          serverInfo().subarray(QWP_HEADER_SIZE),
+          serverInfoVersion,
+        ),
+      );
+      await session.ready;
+      const query = await session.query("select x, null n, i from t");
+      connection.receive(
+        intervalAndNullBatch(4, QWP_INTERVAL_UNIT.MICROS, query.requestId, 2),
+      );
+
+      await expect(query.completion).rejects.toThrow(
+        "unsupported QWP version 2",
+      );
+      await vi.waitFor(() =>
+        expect(connection.closeCalls).toContainEqual({
+          code: 1002,
+          reason: "invalid QWP egress message",
+        }),
+      );
+      await session.close();
+    }
+  });
+
+  it("fails a session whose SERVER_INFO carries version 2", async () => {
+    const connection = new FakeConnection();
+    const session = createQwpEgressSession(connection);
+    connection.receive(
+      versionedFrame(serverInfo().subarray(QWP_HEADER_SIZE), 2),
+    );
+
+    await expect(session.ready).rejects.toThrow("unsupported QWP version 2");
+    await vi.waitFor(() =>
+      expect(connection.closeCalls).toContainEqual({
+        code: 1002,
+        reason: "invalid QWP egress message",
+      }),
+    );
+    await session.close();
   });
 });

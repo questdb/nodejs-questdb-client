@@ -54,7 +54,7 @@ export interface QwpResultArrayValue {
   values: readonly number[] | readonly bigint[];
 }
 
-/** An INTERVAL value, from a QWP version 2 connection. */
+/** An INTERVAL value, from a QWP version 3 connection. */
 export interface QwpIntervalValue {
   /** Lower bound, inclusive; -2^63 is a NULL bound. */
   lo: bigint;

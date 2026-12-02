@@ -385,8 +385,10 @@ function readDesignatedTimestamp(reader: QwpByteReader): number {
 }
 
 /**
- * Decodes one QWP-framed server-to-client egress message, of any version up
- * to {@link QWP_EGRESS_MAX_VERSION}; the message's `version` names it.
+ * Decodes one QWP-framed server-to-client egress message of a version this
+ * client speaks: 1, or 3, {@link QWP_EGRESS_MAX_VERSION}. The message's
+ * `version` names it. A frame of version 2, which QuestDB 9.4.0 to 9.4.2
+ * negotiate for an earlier wire format, is rejected as unsupported.
  * RESULT_END, EXEC_DONE and QUERY_ERROR are read without the trailers that
  * query-details flags add, and rejected if they carry any: decode the
  * responses to a request sent with those flags with

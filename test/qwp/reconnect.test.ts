@@ -9929,7 +9929,7 @@ describe("QWP egress reconnect and replay", () => {
   });
 
   describe("endpoints that negotiated different QWP versions", () => {
-    // A rolling upgrade: the client asks every endpoint for version 2, and a
+    // A rolling upgrade: the client asks every endpoint for version 3, and a
     // node still on a release that speaks only version 1 negotiates 1. Each
     // frame carries the version its connection negotiated, and the session
     // checks it against that connection's SERVER_INFO, so a failover between
@@ -9990,8 +9990,8 @@ describe("QWP egress reconnect and replay", () => {
     }
 
     it.each([
-      [2, 1],
-      [1, 2],
+      [3, 1],
+      [1, 3],
     ] as const)(
       "replays a query from a version %i endpoint on a version %i one",
       async (from, to) => {
@@ -10025,9 +10025,31 @@ describe("QWP egress reconnect and replay", () => {
       },
     );
 
+    it("passes over an endpoint whose SERVER_INFO carries version 2", async () => {
+      // A node of QuestDB 9.4.0 to 9.4.2 negotiates version 2 for an earlier
+      // wire format. The walker reads the version from SERVER_INFO, as a
+      // browser has to, refuses it there, and connects to the next node.
+      const { session, connections } = await versionedFailoverSession(2, 3);
+      expect(session.serverInfo?.version).toBe(3);
+      expect(session.handshake.qwpVersion).toBe(3);
+      const primary = connections.get("primary")!;
+      await expect(primary.closed).resolves.toBeDefined();
+
+      const query = await session.query("select 1");
+      const secondary = connections.get("secondary")!;
+      await vi.waitFor(() => expect(secondary.sent).toHaveLength(1));
+      secondary.receive(atVersion(resultEnd(query.requestId), 3));
+      await expect(query.completion).resolves.toMatchObject({
+        kind: "result-end",
+        version: 3,
+      });
+      expect(primary.sent).toEqual([]);
+      await session.close();
+    });
+
     it.each([
-      [2, 1],
-      [1, 2],
+      [3, 1],
+      [1, 3],
     ] as const)(
       "moves an idle session from a version %i endpoint to a version %i one",
       async (from, to) => {

@@ -31,7 +31,8 @@ export type {
   QwpServerInfoMessage,
 } from "./egress";
 export * from "./errors";
-// Named: decodeQwpFrameUpTo is the egress decoder's, not public API of either
+// Named: decodeQwpFrameUpTo is the egress decoder's, and the version rule
+// beside it the decoder's and the Node upgrade's, not public API of either
 // package.
 export { decodeQwpFrame, encodeQwpFrame, writeQwpFrameHeader } from "./frame";
 export type { QwpFrame, QwpFrameHeader } from "./frame";

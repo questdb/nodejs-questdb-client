@@ -801,7 +801,7 @@ describe("QWP in a real browser", () => {
         new URL(requestedPath!, "http://localhost").searchParams.get(
           "qwp_max_version",
         ),
-      ).toBe("2");
+      ).toBe("3");
       expect(result).toEqual({
         compression: { codec: "zstd", level: 3 },
         level: 3,
