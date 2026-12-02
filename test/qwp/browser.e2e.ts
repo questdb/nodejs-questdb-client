@@ -796,6 +796,12 @@ describe("QWP in a real browser", () => {
           "qwp_max_batch_rows",
         ),
       ).toBe("512");
+      // A browser cannot set X-QWP-Max-Version.
+      expect(
+        new URL(requestedPath!, "http://localhost").searchParams.get(
+          "qwp_max_version",
+        ),
+      ).toBe("2");
       expect(result).toEqual({
         compression: { codec: "zstd", level: 3 },
         level: 3,

@@ -71,6 +71,10 @@ async function readAndReplayServerInfo(
       connection: prependMessage(connection, result.value, iterator, {
         serverRole,
         serverZone,
+        // Every frame carries the version the upgrade negotiated, SERVER_INFO
+        // first. A browser cannot read the X-QWP-Version upgrade header, so
+        // this is the version both runtimes learn it from.
+        qwpVersion: serverInfo.version,
       }),
       serverRole,
       serverZone,
@@ -99,7 +103,11 @@ function prependMessage(
   connection: QwpBinaryConnection,
   first: Uint8Array,
   iterator: AsyncIterator<Uint8Array>,
-  topology: { readonly serverRole: string; readonly serverZone?: string },
+  topology: {
+    readonly serverRole: string;
+    readonly serverZone?: string;
+    readonly qwpVersion: number;
+  },
 ): QwpBinaryConnection {
   let consumed = false;
   const messages: AsyncIterable<Uint8Array> = {

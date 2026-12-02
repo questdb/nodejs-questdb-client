@@ -328,6 +328,12 @@ server that
 advertises the <code>QUERY_DETAILS</code> capability; see
 <a href="media/QWP.md#error-positions-statistics-row-counts-and-paging">QWP.md</a> for how older
 servers are handled.</p>
+<p>Query results carry INTERVAL and NULL columns on a server that speaks QWP
+version 2, which both runtimes ask for. An INTERVAL value is <code>{ lo, hi, unit }</code>,
+two inclusive bounds in microseconds, nanoseconds or plain integers
+(<code>QWP_INTERVAL_UNIT</code>), and every value of a NULL column, the type of an untyped
+<code>NULL</code>, is <code>null</code>. A server that speaks only version 1 fails such a query; see
+<a href="media/QWP.md#interval-and-null-result-columns">QWP.md</a>.</p>
 <p><code>queryTimeoutMs</code> (connect-string key <code>query_timeout_ms</code>) sets the session's
 default query timeout; a per-query <code>timeoutMs</code> overrides it, and zero disables
 it. The timeout runs from the <code>query()</code> call and covers the whole query. When it

@@ -19,6 +19,7 @@ import { orphanIngressSessionOptions } from "./qwp-node/orphan-session-options";
 import {
   decodeQwpContentEncoding,
   encodeQwpAcceptEncoding,
+  QWP_EGRESS_MAX_VERSION,
   QWP_VERSION,
   type QwpEgressCompression,
 } from "../../client-core/src/_qwp/_core";
@@ -378,6 +379,12 @@ export interface QwpNodeWebSocketOptions extends QwpWebSocketConnectOptions {
   authTimeoutMs?: number;
   authorization?: string;
   clientId?: string;
+  /**
+   * The highest QWP version to ask the server for, sent in the
+   * `X-QWP-Max-Version` upgrade header. Ingress speaks only version 1; queries
+   * default to version 2, {@link QWP_EGRESS_MAX_VERSION}, whose results may
+   * carry INTERVAL and NULL columns.
+   */
   maxVersion?: number;
   /** Test hook; defaults to the Node-only `ws` implementation. */
   webSocketFactory?: (
@@ -717,6 +724,7 @@ function createQwpNodeConnectionFactory(
         endpoint,
         signal,
         options.requestDurableAck === true,
+        QWP_VERSION,
         ownedBy,
       ),
     {
@@ -756,6 +764,10 @@ function connectQwpNodeEndpoint(
   // A parameter rather than an options field: the egress path passes false,
   // so no shared options object can ask /read/v1 for durable ACK.
   requestDurableAck: boolean,
+  // The highest version the endpoint's side of the protocol speaks, which is
+  // also the version asked for when `maxVersion` names none: QWP_VERSION for
+  // ingress, QWP_EGRESS_MAX_VERSION for queries.
+  highestVersion: number,
   // Likewise: /read/v1 creates nothing, so egress names no owner.
   ownedBy?: string,
 ): Promise<QwpBinaryConnection> {
@@ -783,16 +795,16 @@ function connectQwpNodeEndpoint(
     options.agent,
     endpointUrl.protocol === "wss:",
   );
-  const clientMaxVersion = options.maxVersion ?? QWP_VERSION;
+  const clientMaxVersion = options.maxVersion ?? highestVersion;
   if (
     !Number.isSafeInteger(clientMaxVersion) ||
     clientMaxVersion < 1 ||
-    clientMaxVersion > QWP_VERSION
+    clientMaxVersion > highestVersion
   ) {
     return Promise.reject(
       qwpNonRetryable(
         new RangeError(
-          `maxVersion must be an integer between 1 and ${QWP_VERSION}`,
+          `maxVersion must be an integer between 1 and ${highestVersion}`,
         ),
       ),
     );
@@ -1330,7 +1342,13 @@ export async function connectQwpNodeEgress(
       transport.url,
       transport.failoverUrls,
       (endpoint, signal) =>
-        connectQwpNodeEndpoint(transport, endpoint, signal, false),
+        connectQwpNodeEndpoint(
+          transport,
+          endpoint,
+          signal,
+          false,
+          QWP_EGRESS_MAX_VERSION,
+        ),
       { target: options.target, zone: options.zone },
       options.serverInfoTimeoutMs ?? QWP_DEFAULT_EGRESS_SERVER_INFO_TIMEOUT_MS,
     ),

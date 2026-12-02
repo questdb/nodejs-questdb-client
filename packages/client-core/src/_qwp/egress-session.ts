@@ -17,6 +17,7 @@ import {
   QWP_RESET_MASK_DICTIONARY,
   QWP_STATUS,
   QwpBindSetter,
+  type QwpEgressMessage,
   QwpExecDoneMessage,
   type QwpNegotiatedEgressCompression,
   QwpProtocolError,
@@ -1978,6 +1979,25 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     }
   }
 
+  /**
+   * Rejects a frame whose version is not the one the connection negotiated.
+   * Every frame the server sends carries that version, SERVER_INFO first, so
+   * a frame of another version is corrupt, as one of a version this client
+   * does not speak is.
+   */
+  private checkFrameVersion(message: QwpEgressMessage): void {
+    const serverInfo = this.currentServerInfo;
+    if (
+      serverInfo !== undefined &&
+      message.kind !== "server-info" &&
+      message.version !== serverInfo.version
+    ) {
+      throw new QwpProtocolError(
+        `QWP frame version ${message.version} does not match the negotiated version ${serverInfo.version}`,
+      );
+    }
+  }
+
   private async consumeMessages(): Promise<void> {
     try {
       for await (const payload of this.connection.messages) {
@@ -1986,6 +2006,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
             payload,
             this.responseQueryFlags,
           );
+          this.checkFrameVersion(message);
           switch (message.kind) {
             case "server-info":
               if (this.currentServerInfo) {

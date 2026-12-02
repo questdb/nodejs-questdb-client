@@ -2,6 +2,7 @@ import { encodeUtf8, QwpByteReader, QwpByteWriter } from "./bytes";
 import { encodeQwpBinds, QwpBindSetter } from "./binds";
 import {
   QWP_EGRESS_CAPABILITY,
+  QWP_EGRESS_MAX_VERSION,
   QWP_EGRESS_MESSAGE,
   QWP_MAX_COLUMNS_PER_TABLE,
   QWP_QUERY_FLAG_COUNT_ROWS,
@@ -11,7 +12,7 @@ import {
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
 } from "./constants";
-import { decodeQwpFrame, QwpFrameHeader } from "./frame";
+import { decodeQwpFrameUpTo, QwpFrameHeader } from "./frame";
 import { QwpProtocolError } from "./errors";
 import { readQwpVarint, writeQwpVarint } from "./varint";
 
@@ -384,10 +385,12 @@ function readDesignatedTimestamp(reader: QwpByteReader): number {
 }
 
 /**
- * Decodes one QWP-framed server-to-client egress message. RESULT_END, EXEC_DONE
- * and QUERY_ERROR are read without the trailers that query-details flags add,
- * and rejected if they carry any: decode the responses to a request sent with
- * those flags with {@link decodeQwpEgressMessageWithQueryFlags}.
+ * Decodes one QWP-framed server-to-client egress message, of any version up
+ * to {@link QWP_EGRESS_MAX_VERSION}; the message's `version` names it.
+ * RESULT_END, EXEC_DONE and QUERY_ERROR are read without the trailers that
+ * query-details flags add, and rejected if they carry any: decode the
+ * responses to a request sent with those flags with
+ * {@link decodeQwpEgressMessageWithQueryFlags}.
  */
 export function decodeQwpEgressMessage(bytes: Uint8Array): QwpEgressMessage {
   // One parameter, as published: `map()` and `Array.from()` pass the index as
@@ -431,7 +434,7 @@ function decodeEgressMessage(
   queryFlags: bigint,
   readTrailers: boolean,
 ): QwpEgressMessage {
-  const frame = decodeQwpFrame(bytes);
+  const frame = decodeQwpFrameUpTo(bytes, QWP_EGRESS_MAX_VERSION);
   const reader = new QwpByteReader(frame.payload);
   const messageKind = reader.readUint8("egress message kind");
   const header: QwpFrameHeader = {

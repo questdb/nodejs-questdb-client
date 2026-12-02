@@ -359,10 +359,13 @@ function symbolTable(name: string, values: readonly string[]): QwpTableBuffer {
   return table;
 }
 
-function serverInfoFrame(compression?: {
-  codec: number;
-  level: number;
-}): Uint8Array {
+function serverInfoFrame(
+  compression?: {
+    codec: number;
+    level: number;
+  },
+  version = 1,
+): Uint8Array {
   const writer = new QwpByteWriter();
   writer
     .writeUint8(QWP_EGRESS_MESSAGE.SERVER_INFO)
@@ -375,7 +378,9 @@ function serverInfoFrame(compression?: {
   if (compression) {
     writer.writeUint8(compression.codec).writeUint8(compression.level);
   }
-  return encodeQwpFrame(writer.toUint8Array());
+  const frame = encodeQwpFrame(writer.toUint8Array());
+  frame[4] = version; // the version the connection negotiated
+  return frame;
 }
 
 function ingressServerInfo(
@@ -802,7 +807,7 @@ describe("QWP WebSocket adapters", () => {
     const socket = new FakeWebSocket();
     const events: string[] = [];
     const connecting = connectQwpBrowserWebSocket({
-      url: "wss://questdb.example/proxy/write/v4?tenant=blue&query=stale&session=false&qwp_browser_handshake=v1&qwp_accept_encoding=zstd&qwp_max_batch_rows=10&qwp_owned_by=team",
+      url: "wss://questdb.example/proxy/write/v4?tenant=blue&query=stale&session=false&qwp_browser_handshake=v1&qwp_accept_encoding=zstd&qwp_max_batch_rows=10&qwp_max_version=2&qwp_owned_by=team",
       sessionBootstrap: {
         authentication: { type: "bearer", token: "rest-token" },
         fetch: async (input) => {
@@ -827,6 +832,7 @@ describe("QWP WebSocket adapters", () => {
     expect(bootstrapUrl.searchParams.has("qwp_browser_handshake")).toBe(false);
     expect(bootstrapUrl.searchParams.has("qwp_accept_encoding")).toBe(false);
     expect(bootstrapUrl.searchParams.has("qwp_max_batch_rows")).toBe(false);
+    expect(bootstrapUrl.searchParams.has("qwp_max_version")).toBe(false);
     expect(bootstrapUrl.searchParams.has("qwp_owned_by")).toBe(false);
     expect(events[1]).toBe("websocket");
     await connection.close();
@@ -1961,6 +1967,102 @@ describe("QWP WebSocket adapters", () => {
     expect(session.negotiatedZstdLevel).toBe(0);
     await session.close();
   });
+
+  it.each([
+    { maxVersion: undefined, header: "2", serverVersion: 2 },
+    { maxVersion: 2, header: "2", serverVersion: 1 },
+    { maxVersion: 1, header: "1", serverVersion: 1 },
+  ])(
+    "asks a Node query connection for QWP version $header and runs at $serverVersion",
+    async ({ maxVersion, header, serverVersion }) => {
+      const socket = new FakeWebSocket();
+      let capturedHeaders: Record<string, string> | undefined;
+      const connecting = connectQwpNodeEgress({
+        url: "ws://localhost:9000/read/v1",
+        ...(maxVersion === undefined ? {} : { maxVersion }),
+        webSocketFactory: (_url, options) => {
+          capturedHeaders = options.headers;
+          options.onUpgrade({ "x-qwp-version": String(serverVersion) });
+          return asQwpSocket(socket);
+        },
+      });
+      socket.open();
+      socket.message(serverInfoFrame(undefined, serverVersion));
+
+      const session = await connecting;
+      expect(capturedHeaders?.["X-QWP-Max-Version"]).toBe(header);
+      expect(session.handshake.qwpVersion).toBe(serverVersion);
+      await session.close();
+    },
+  );
+
+  it("rejects a Node query server that answers with a version above the one asked for", async () => {
+    const socket = new FakeWebSocket();
+    const connecting = connectQwpNodeEgress({
+      url: "ws://localhost:9000/read/v1",
+      reconnect: false,
+      webSocketFactory: (_url, options) => {
+        options.onUpgrade({ "x-qwp-version": "3" });
+        return asQwpSocket(socket);
+      },
+    });
+    socket.open();
+
+    await expect(connecting).rejects.toMatchObject({
+      name: "QwpVersionMismatchError",
+      serverVersion: 3,
+      clientMaxVersion: 2,
+    } satisfies Partial<QwpVersionMismatchError>);
+  });
+
+  it("rejects a Node maxVersion above the one its side of the protocol speaks", async () => {
+    let factoryCalls = 0;
+    const webSocketFactory = () => {
+      factoryCalls++;
+      return asQwpSocket(new FakeWebSocket());
+    };
+    await expect(
+      connectQwpNodeEgress({
+        url: "ws://localhost:9000/read/v1",
+        maxVersion: 3,
+        reconnect: false,
+        webSocketFactory,
+      }),
+    ).rejects.toThrow("maxVersion must be an integer between 1 and 2");
+    // ingress speaks version 1 alone
+    await expect(
+      connectQwpNodeWebSocket({
+        url: "ws://localhost:9000/write/v4",
+        maxVersion: 2,
+        webSocketFactory,
+      }),
+    ).rejects.toThrow("maxVersion must be an integer between 1 and 1");
+    expect(factoryCalls).toBe(0);
+  });
+
+  it.each([2, 1])(
+    "asks a browser query connection for QWP version 2 and runs at the %s SERVER_INFO carries",
+    async (serverVersion) => {
+      const socket = new FakeWebSocket();
+      let capturedUrl: string | URL | undefined;
+      const connecting = connectQwpBrowserEgress({
+        url: "ws://localhost:9000/read/v1",
+        webSocketFactory: (url) => {
+          capturedUrl = url;
+          return asQwpSocket(socket);
+        },
+      });
+      socket.open();
+      socket.message(serverInfoFrame(undefined, serverVersion));
+
+      const session = await connecting;
+      expect(new URL(capturedUrl!).searchParams.get("qwp_max_version")).toBe(
+        "2",
+      );
+      expect(session.handshake.qwpVersion).toBe(serverVersion);
+      await session.close();
+    },
+  );
 
   it("never requests durable ACK on a Node egress upgrade", async () => {
     // requestDurableAck is an ingress option, but a JavaScript caller can

@@ -1768,6 +1768,28 @@ const session = await connectQwpBrowserEgress({
 });
 ```
 
+### INTERVAL and NULL result columns
+
+Query results carry INTERVAL and NULL columns from QWP version 2 on. The client
+asks for version 2: Node sends `X-QWP-Max-Version`, and browsers, which cannot set
+upgrade headers, the `qwp_max_version` URL parameter. The server answers with the
+highest version both speak, which every frame it sends carries, and
+`session.handshake.qwpVersion` reports it in both runtimes. Node's `maxVersion: 1`
+asks for version 1 alone.
+
+- An INTERVAL column, `QWP_COLUMN_TYPE.INTERVAL`, holds `{ lo, hi, unit }` values:
+  two inclusive int64 bounds in the column's `intervalUnit`, which is
+  `QWP_INTERVAL_UNIT.MICROS` for TIMESTAMP bounds, `NANOS` for TIMESTAMP_NS bounds,
+  and `RAW` for the plain integers of the `lo:hi` range that slices arrays. A bound
+  of -2^63 is NULL. Views read the bounds with `getIntervalLo()` and
+  `getIntervalHi()`.
+- A NULL column, `QWP_COLUMN_TYPE.NULL`, is the type of an untyped NULL, such as
+  `SELECT NULL`, the `NaN` literal, or a `CASE` whose every branch is NULL. Every
+  value is `null`, and the column carries no data on the wire.
+
+A server that speaks only version 1 fails a query whose result has a column of
+either type with a `QwpEgressQueryError`, as all servers did before version 2.
+
 ### Error positions, statistics, row counts and paging
 
 Per-query options ask QuestDB for what `/exec` reports besides the rows: where an

@@ -5,11 +5,13 @@ import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import {
   decodeQwpEgressMessage,
+  decodeQwpFrame,
   encodeQwpFrame,
   encodeQwpGorilla,
   encodeQwpQueryRequest,
   QWP_COLUMN_TYPE,
   QWP_EGRESS_CAPABILITY,
+  QWP_EGRESS_MAX_VERSION,
   QWP_EGRESS_MESSAGE,
   QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
   QWP_FLAG_GORILLA,
@@ -17,6 +19,8 @@ import {
   QWP_DEFAULT_EGRESS_INITIAL_CREDIT,
   QWP_DEFAULT_EGRESS_SERVER_INFO_TIMEOUT_MS,
   QWP_ENCODING_GORILLA,
+  QWP_HEADER_SIZE,
+  QWP_INTERVAL_UNIT,
   QWP_MAX_CELLS_PER_BATCH,
   QWP_MAX_COLUMNS_PER_TABLE,
   QWP_MAX_ZSTD_DECOMPRESSED_SIZE,
@@ -30,6 +34,7 @@ import {
   QWP_QUERY_FLAG_STATS,
   QWP_RESET_MASK_DICTIONARY,
   QWP_STATUS,
+  QWP_VERSION,
   QwpByteReader,
   QwpByteWriter,
   QwpColumnType,
@@ -47,11 +52,14 @@ import {
   QwpResultBatchView,
   QwpResultRowView,
   readQwpVarint,
+  writeQwpFrameHeader,
   writeQwpVarint,
 } from "../../packages/client-core/src/qwp";
 import type {
   QwpEgressQueryOptions,
   QwpEgressViewCallbackControl,
+  QwpIntervalUnit,
+  QwpResultValue,
 } from "../../packages/client-core/src/qwp";
 // Internal: neither package root exports these.
 import {
@@ -5141,4 +5149,349 @@ describe("QwpEgressSession query details", () => {
       await session.close();
     },
   );
+});
+
+/** A QWP frame of the given version, as a version 2 query connection gets. */
+function versionedFrame(
+  payload: Uint8Array,
+  version: number,
+  flags = 0,
+  tableCount = 0,
+): Uint8Array {
+  const writer = new QwpByteWriter(QWP_HEADER_SIZE + payload.length);
+  writeQwpFrameHeader(writer, {
+    version,
+    flags,
+    tableCount,
+    payloadLength: payload.length,
+  });
+  writer.writeBytes(payload);
+  return writer.toUint8Array();
+}
+
+/** The row of `intervalAndNullBatch()` whose INTERVAL is NULL. */
+const isNullIntervalRow = (row: number): boolean => row % 3 === 1;
+
+/**
+ * A first RESULT_BATCH of a version 2 connection, of three columns: LONG `x`
+ * holding the row number, NULL `n`, and INTERVAL `i` in `unit`, NULL in every
+ * row `isNullIntervalRow()` names and from 10 times the row to that plus 9 in
+ * the others.
+ */
+function intervalAndNullBatch(
+  rows: number,
+  unit: number,
+  requestId = 0n,
+  version = 2,
+): Uint8Array {
+  const payload = new QwpByteWriter();
+  payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(requestId);
+  writeQwpVarint(payload, 0); // batch sequence
+  writeQwpVarint(payload, 0); // empty dictionary delta start
+  writeQwpVarint(payload, 0); // empty dictionary delta count
+  writeQwpVarint(payload, 0); // table name
+  writeQwpVarint(payload, rows);
+  writeQwpVarint(payload, 3); // columns
+  writeString(payload, "x");
+  payload.writeUint8(QWP_COLUMN_TYPE.LONG);
+  writeString(payload, "n");
+  payload.writeUint8(QWP_COLUMN_TYPE.NULL);
+  writeString(payload, "i");
+  payload.writeUint8(QWP_COLUMN_TYPE.INTERVAL);
+  // x: no NULLs
+  payload.writeUint8(0);
+  for (let row = 0; row < rows; row++) payload.writeBigInt64(BigInt(row));
+  // n: nothing at all
+  // i: the null bitmap, the unit, then the bounds of each non-NULL value
+  const nulls = new Uint8Array(Math.ceil(rows / 8));
+  let hasNulls = false;
+  for (let row = 0; row < rows; row++) {
+    if (isNullIntervalRow(row)) {
+      nulls[row >> 3] |= 1 << (row & 7);
+      hasNulls = true;
+    }
+  }
+  if (hasNulls) payload.writeUint8(1).writeBytes(nulls);
+  else payload.writeUint8(0);
+  payload.writeUint8(unit);
+  for (let row = 0; row < rows; row++) {
+    if (isNullIntervalRow(row)) continue;
+    payload.writeBigInt64(BigInt(row * 10)).writeBigInt64(BigInt(row * 10 + 9));
+  }
+  return versionedFrame(
+    payload.toUint8Array(),
+    version,
+    QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+    1,
+  );
+}
+
+/** The INTERVAL value `intervalAndNullBatch()` sends in `row`. */
+function expectedInterval(row: number, unit: QwpIntervalUnit): QwpResultValue {
+  return isNullIntervalRow(row)
+    ? null
+    : { lo: BigInt(row * 10), hi: BigInt(row * 10 + 9), unit };
+}
+
+function resultBatchMessage(frame: Uint8Array) {
+  const message = decodeQwpEgressMessage(frame);
+  if (message.kind !== "result-batch") throw new Error("unexpected message");
+  return message;
+}
+
+describe("QWP version 2 result columns", () => {
+  it("decodes INTERVAL and NULL columns into values", () => {
+    const rows = 7;
+    const message = resultBatchMessage(
+      intervalAndNullBatch(rows, QWP_INTERVAL_UNIT.NANOS),
+    );
+    expect(message.version).toBe(2);
+    const batch = new QwpResultBatchDecoder().decode(message);
+
+    expect(batch.columns[0].values).toEqual([0n, 1n, 2n, 3n, 4n, 5n, 6n]);
+    // A NULL column carries no unit, scale or precision.
+    expect(batch.columns[1]).toEqual({
+      name: "n",
+      type: QWP_COLUMN_TYPE.NULL,
+      values: new Array(rows).fill(null),
+    });
+    expect(batch.columns[2]).toEqual({
+      name: "i",
+      type: QWP_COLUMN_TYPE.INTERVAL,
+      intervalUnit: QWP_INTERVAL_UNIT.NANOS,
+      values: Array.from({ length: rows }, (_, row) =>
+        expectedInterval(row, QWP_INTERVAL_UNIT.NANOS),
+      ),
+    });
+    expect([...batch.rows()][2]).toEqual([
+      2n,
+      null,
+      { lo: 20n, hi: 29n, unit: QWP_INTERVAL_UNIT.NANOS },
+    ]);
+  });
+
+  it("reads INTERVAL and NULL columns through views", () => {
+    const rows = 7;
+    const decoder = new QwpResultBatchDecoder();
+    const message = resultBatchMessage(
+      intervalAndNullBatch(rows, QWP_INTERVAL_UNIT.MICROS),
+    );
+    const batch = decoder.decodeView(message);
+
+    const nullColumn = batch.column(1);
+    expect(nullColumn.type).toBe(QWP_COLUMN_TYPE.NULL);
+    expect(nullColumn.nonNullCount).toBe(0);
+    expect(nullColumn.bytesPerValue).toBe(-1);
+    expect(nullColumn.valuesBytes()).toBeUndefined();
+    expect(nullColumn.intervalUnit).toBeUndefined();
+    const nullBitmap = nullColumn.nullBitmapBytes()!;
+    expect(nullBitmap.length).toBe(1);
+    for (let row = 0; row < rows; row++) {
+      expect(nullBitmap[0] & (1 << row)).not.toBe(0);
+    }
+    expect([...nullColumn.nonNullIndexView()!]).toEqual(
+      new Array(rows).fill(-1),
+    );
+
+    const interval = batch.column(2);
+    expect(interval.type).toBe(QWP_COLUMN_TYPE.INTERVAL);
+    expect(interval.intervalUnit).toBe(QWP_INTERVAL_UNIT.MICROS);
+    expect(interval.bytesPerValue).toBe(16);
+    expect(interval.nonNullCount).toBe(5);
+    expect(interval.valuesBytes()!.length).toBe(5 * 16);
+
+    for (let row = 0; row < rows; row++) {
+      expect(nullColumn.isNull(row)).toBe(true);
+      expect(nullColumn.get(row)).toBeNull();
+      expect(nullColumn.nonNullIndex(row)).toBe(-1);
+      expect(interval.get(row)).toEqual(
+        expectedInterval(row, QWP_INTERVAL_UNIT.MICROS),
+      );
+      const isNull = isNullIntervalRow(row);
+      expect(interval.isNull(row)).toBe(isNull);
+      expect(interval.getIntervalLo(row)).toBe(isNull ? 0n : BigInt(row * 10));
+      expect(interval.getIntervalHi(row)).toBe(
+        isNull ? 0n : BigInt(row * 10 + 9),
+      );
+      const rowView = batch.row(row);
+      expect(rowView.isNull(1)).toBe(true);
+      expect(rowView.get(1)).toBeNull();
+      expect(rowView.getLong(0)).toBe(BigInt(row));
+      expect(rowView.getIntervalLo(2)).toBe(interval.getIntervalLo(row));
+      expect(rowView.getIntervalHi(2)).toBe(interval.getIntervalHi(row));
+    }
+
+    // The typed accessors of other types refuse the new columns, and the
+    // other way around.
+    expect(() => interval.getLong(0)).toThrow(TypeError);
+    expect(() => batch.column(0).getIntervalLo(0)).toThrow(TypeError);
+    expect(() => nullColumn.getIntervalHi(0)).toThrow(TypeError);
+
+    // A materialized copy equals what decode() makes of the same frame.
+    expect(batch.materialize().columns).toEqual(
+      new QwpResultBatchDecoder().decode(
+        resultBatchMessage(
+          intervalAndNullBatch(rows, QWP_INTERVAL_UNIT.MICROS),
+        ),
+      ).columns,
+    );
+  });
+
+  it("marks every row of a NULL column NULL at any batch size", () => {
+    const decoder = new QwpResultBatchDecoder();
+    // Sizes on both sides of a bitmap byte, of the first scratch allocation
+    // and of a regrown one, then a small batch reusing the large scratch.
+    for (const rows of [0, 1, 7, 8, 9, 127, 128, 129, 5000, 3]) {
+      decoder.resetQuerySchema();
+      const batch = decoder.decodeView(
+        resultBatchMessage(intervalAndNullBatch(rows, QWP_INTERVAL_UNIT.RAW)),
+      );
+      const nullColumn = batch.column(1);
+      expect(nullColumn.rowCount).toBe(rows);
+      expect(nullColumn.nullBitmapBytes()!.length).toBe(Math.ceil(rows / 8));
+      for (let row = 0; row < rows; row++) {
+        expect(nullColumn.isNull(row)).toBe(true);
+        expect(nullColumn.nonNullIndex(row)).toBe(-1);
+        // the column after the NULL one reads from the right bytes
+        expect(batch.column(2).get(row)).toEqual(
+          expectedInterval(row, QWP_INTERVAL_UNIT.RAW),
+        );
+      }
+      batch.release();
+    }
+  });
+
+  it("decodes every INTERVAL unit and rejects one the protocol does not define", () => {
+    for (const unit of Object.values(QWP_INTERVAL_UNIT)) {
+      const message = resultBatchMessage(intervalAndNullBatch(3, unit));
+      expect(
+        new QwpResultBatchDecoder().decode(message).columns[2],
+      ).toMatchObject({
+        intervalUnit: unit,
+      });
+      expect(
+        new QwpResultBatchDecoder().decodeView(message).column(2).intervalUnit,
+      ).toBe(unit);
+    }
+    for (const unit of [3, 255]) {
+      const message = resultBatchMessage(intervalAndNullBatch(3, unit));
+      expect(() => new QwpResultBatchDecoder().decode(message)).toThrow(
+        `interval unit out of range: ${unit}`,
+      );
+      expect(() => new QwpResultBatchDecoder().decodeView(message)).toThrow(
+        `interval unit out of range: ${unit}`,
+      );
+    }
+    // A frame that ends inside the last bound.
+    const truncated = intervalAndNullBatch(3, QWP_INTERVAL_UNIT.MICROS);
+    const message = resultBatchMessage(
+      versionedFrame(
+        truncated.subarray(QWP_HEADER_SIZE, truncated.length - 1),
+        2,
+        QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+        1,
+      ),
+    );
+    expect(() => new QwpResultBatchDecoder().decode(message)).toThrow(
+      /truncated QWP payload while reading interval values/,
+    );
+    expect(() => new QwpResultBatchDecoder().decodeView(message)).toThrow(
+      /truncated QWP payload while reading interval values/,
+    );
+  });
+
+  it("reads egress frames of each version it speaks, and ingress frames of version 1 only", () => {
+    const payload = new QwpByteWriter()
+      .writeUint8(QWP_EGRESS_MESSAGE.CACHE_RESET)
+      .writeUint8(QWP_RESET_MASK_DICTIONARY)
+      .toUint8Array();
+    expect(QWP_EGRESS_MAX_VERSION).toBe(2);
+    for (const version of [1, 2]) {
+      expect(
+        decodeQwpEgressMessage(versionedFrame(payload, version)),
+      ).toMatchObject({ kind: "cache-reset", version });
+    }
+    for (const version of [0, 3, 255]) {
+      expect(() =>
+        decodeQwpEgressMessage(versionedFrame(payload, version)),
+      ).toThrow(`unsupported QWP version ${version}`);
+    }
+    expect(decodeQwpFrame(versionedFrame(payload, QWP_VERSION)).version).toBe(
+      1,
+    );
+    expect(() => decodeQwpFrame(versionedFrame(payload, 2))).toThrow(
+      "unsupported QWP version 2",
+    );
+  });
+
+  it("streams INTERVAL and NULL columns on a version 2 session", async () => {
+    const connection = new FakeConnection();
+    const session = createQwpEgressSession(connection);
+    connection.receive(
+      versionedFrame(serverInfo().subarray(QWP_HEADER_SIZE), 2),
+    );
+    await expect(session.ready).resolves.toMatchObject({ version: 2 });
+
+    const query = await session.query("select x, null n, i from t");
+    connection.receive(
+      intervalAndNullBatch(4, QWP_INTERVAL_UNIT.MICROS, query.requestId),
+    );
+    connection.receive(
+      versionedFrame(
+        resultEnd(query.requestId, 4n).subarray(QWP_HEADER_SIZE),
+        2,
+      ),
+    );
+    const values: (readonly QwpResultValue[])[] = [];
+    for await (const batch of query) values.push(...batch.rows());
+    expect(values).toEqual(
+      Array.from({ length: 4 }, (_, row) => [
+        BigInt(row),
+        null,
+        expectedInterval(row, QWP_INTERVAL_UNIT.MICROS),
+      ]),
+    );
+    await expect(query.completion).resolves.toMatchObject({
+      kind: "result-end",
+      version: 2,
+    });
+    await session.close();
+  });
+
+  it("fails a session whose frame leaves the version it negotiated", async () => {
+    for (const [serverInfoVersion, batchVersion] of [
+      [2, 1],
+      [1, 2],
+    ]) {
+      const connection = new FakeConnection();
+      const session = createQwpEgressSession(connection);
+      connection.receive(
+        versionedFrame(
+          serverInfo().subarray(QWP_HEADER_SIZE),
+          serverInfoVersion,
+        ),
+      );
+      await session.ready;
+      const query = await session.query("select x, null n, i from t");
+      connection.receive(
+        intervalAndNullBatch(
+          4,
+          QWP_INTERVAL_UNIT.MICROS,
+          query.requestId,
+          batchVersion,
+        ),
+      );
+
+      await expect(query.completion).rejects.toThrow(
+        `QWP frame version ${batchVersion} does not match the negotiated version ${serverInfoVersion}`,
+      );
+      await vi.waitFor(() =>
+        expect(connection.closeCalls).toContainEqual({
+          code: 1002,
+          reason: "invalid QWP egress message",
+        }),
+      );
+      await session.close();
+    }
+  });
 });

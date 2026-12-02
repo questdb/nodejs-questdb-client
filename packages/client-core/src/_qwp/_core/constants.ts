@@ -1,6 +1,17 @@
 /** ASCII `QWP1`, represented as its little-endian uint32 value. */
 export const QWP_MAGIC = 0x31505751;
+/**
+ * The first QWP protocol version, and the only one ingress speaks. The query
+ * endpoint negotiates up to {@link QWP_EGRESS_MAX_VERSION}.
+ */
 export const QWP_VERSION = 1;
+/**
+ * The highest QWP version this client asks the query endpoint for. Version 2
+ * adds the INTERVAL and NULL result column types; a server that speaks only
+ * version 1 negotiates that, and fails a query whose result has a column of
+ * either type.
+ */
+export const QWP_EGRESS_MAX_VERSION = 2;
 export const QWP_HEADER_SIZE = 12;
 
 export const QWP_FLAG_DEFER_COMMIT = 0x01;
@@ -34,10 +45,34 @@ export const QWP_COLUMN_TYPE = {
   CHAR: 0x16,
   BINARY: 0x17,
   IPV4: 0x18,
+  /**
+   * Query results only, on a QWP version 2 connection: two int64 bounds, both
+   * inclusive, in the unit of the column ({@link QWP_INTERVAL_UNIT}).
+   */
+  INTERVAL: 0x19,
+  /**
+   * Query results only, on a QWP version 2 connection: the type of an untyped
+   * NULL, such as the `NULL` and `NaN` literals, whose every value is NULL.
+   * The column has no data on the wire.
+   */
+  NULL: 0x1a,
 } as const;
 
 export type QwpColumnType =
   (typeof QWP_COLUMN_TYPE)[keyof typeof QWP_COLUMN_TYPE];
+
+/** The unit of the bounds of an INTERVAL result column, as the wire names it. */
+export const QWP_INTERVAL_UNIT = {
+  /** Plain integers, as the `lo:hi` range that slices arrays makes them. */
+  RAW: 0,
+  /** TIMESTAMP bounds: microseconds since the epoch. */
+  MICROS: 1,
+  /** TIMESTAMP_NS bounds: nanoseconds since the epoch. */
+  NANOS: 2,
+} as const;
+
+export type QwpIntervalUnit =
+  (typeof QWP_INTERVAL_UNIT)[keyof typeof QWP_INTERVAL_UNIT];
 
 export const QWP_ENCODING_UNCOMPRESSED = 0x00;
 export const QWP_ENCODING_GORILLA = 0x01;

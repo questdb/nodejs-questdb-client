@@ -567,6 +567,13 @@ advertises the `QUERY_DETAILS` capability; see
 [QWP.md](QWP.md#error-positions-statistics-row-counts-and-paging) for how older
 servers are handled.
 
+Query results carry INTERVAL and NULL columns on a server that speaks QWP
+version 2, which both runtimes ask for. An INTERVAL value is `{ lo, hi, unit }`,
+two inclusive bounds in microseconds, nanoseconds or plain integers
+(`QWP_INTERVAL_UNIT`), and every value of a NULL column, the type of an untyped
+`NULL`, is `null`. A server that speaks only version 1 fails such a query; see
+[QWP.md](QWP.md#interval-and-null-result-columns).
+
 `queryTimeoutMs` (connect-string key `query_timeout_ms`) sets the session's
 default query timeout; a per-query `timeoutMs` overrides it, and zero disables
 it. The timeout runs from the `query()` call and covers the whole query. When it

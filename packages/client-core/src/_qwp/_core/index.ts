@@ -31,7 +31,10 @@ export type {
   QwpServerInfoMessage,
 } from "./egress";
 export * from "./errors";
-export * from "./frame";
+// Named: decodeQwpFrameUpTo is the egress decoder's, not public API of either
+// package.
+export { decodeQwpFrame, encodeQwpFrame, writeQwpFrameHeader } from "./frame";
+export type { QwpFrame, QwpFrameHeader } from "./frame";
 export * from "./gorilla";
 export {
   decodeQwpIngressResponse,

@@ -6,12 +6,14 @@ import {
   QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
   QWP_FLAG_GORILLA,
   QWP_FLAG_ZSTD,
+  QWP_INTERVAL_UNIT,
   QWP_MAX_ARRAY_DIMENSION_LENGTH,
   QWP_MAX_CELLS_PER_BATCH,
   QWP_MAX_COLUMNS_PER_TABLE,
   QWP_MAX_IDENTIFIER_BYTES,
   QWP_RESET_MASK_DICTIONARY,
   QwpColumnType,
+  QwpIntervalUnit,
 } from "./constants";
 import { QwpResultBatchMessage } from "./egress";
 import { QwpProtocolError } from "./errors";
@@ -52,6 +54,16 @@ export interface QwpResultArrayValue {
   values: readonly number[] | readonly bigint[];
 }
 
+/** An INTERVAL value, from a QWP version 2 connection. */
+export interface QwpIntervalValue {
+  /** Lower bound, inclusive; -2^63 is a NULL bound. */
+  lo: bigint;
+  /** Upper bound, inclusive; -2^63 is a NULL bound. */
+  hi: bigint;
+  /** The unit of both bounds, the same for every value of the column. */
+  unit: QwpIntervalUnit;
+}
+
 export type QwpResultValue =
   | boolean
   | number
@@ -63,6 +75,7 @@ export type QwpResultValue =
   | QwpLong256Value
   | QwpGeohashValue
   | QwpResultArrayValue
+  | QwpIntervalValue
   | null;
 
 export interface QwpResultColumnSchema {
@@ -74,6 +87,8 @@ export interface QwpResultColumn extends QwpResultColumnSchema {
   values: readonly QwpResultValue[];
   scale?: number;
   precisionBits?: number;
+  /** The unit of an INTERVAL column's bounds. */
+  intervalUnit?: QwpIntervalUnit;
 }
 
 export class QwpResultBatch {
@@ -132,8 +147,14 @@ class QwpResultColumnViewLayout {
   arrayLengths?: Int32Array;
   scale?: number;
   precisionBits?: number;
+  intervalUnit?: QwpIntervalUnit;
   /** Decoded Gorilla timestamps, as low/high int32 word pairs. */
   timestampWords?: Int32Array;
+  /**
+   * A bitmap with every bit set, which the null bitmap of a NULL column, whose
+   * every row is NULL and which carries no bitmap on the wire, views.
+   */
+  allNullBitmap?: Uint8Array;
   readonly localSymbols: string[] = [];
 
   reset(schema: QwpResultColumnSchema, rowCount: number): void {
@@ -147,6 +168,7 @@ class QwpResultColumnViewLayout {
     this.symbolDictionary = undefined;
     this.scale = undefined;
     this.precisionBits = undefined;
+    this.intervalUnit = undefined;
     this.localSymbols.length = 0;
   }
 
@@ -188,6 +210,19 @@ class QwpResultColumnViewLayout {
   ensureArrayLengths(size: number): Int32Array {
     this.arrayLengths = ensureInt32Capacity(this.arrayLengths, size);
     return this.arrayLengths;
+  }
+
+  /** Marks every row NULL, for a NULL column. */
+  setAllNull(): void {
+    const bytes = Math.ceil(this.rowCount / 8);
+    if (!this.allNullBitmap || this.allNullBitmap.length < bytes) {
+      let capacity = Math.max(16, this.allNullBitmap?.length ?? 0);
+      while (capacity < bytes) capacity *= 2;
+      this.allNullBitmap = new Uint8Array(capacity).fill(0xff);
+    }
+    this.nullBitmap = this.allNullBitmap.subarray(0, bytes);
+    this.ensureNonNullIndexes(this.rowCount).fill(-1, 0, this.rowCount);
+    this.nonNullCount = 0;
   }
 
   isNull(row: number): boolean {
@@ -248,7 +283,15 @@ export class QwpResultColumnView {
     return this.layout().precisionBits;
   }
 
-  /** Fixed-width stride, zero for bit-packed BOOLEAN, or -1 when variable. */
+  /** The unit of an INTERVAL column's bounds; undefined for other types. */
+  get intervalUnit(): QwpIntervalUnit | undefined {
+    return this.layout().intervalUnit;
+  }
+
+  /**
+   * Fixed-width stride, zero for bit-packed BOOLEAN, or -1 when variable, and
+   * for a NULL column, which carries no values.
+   */
   get bytesPerValue(): number {
     const layout = this.layout();
     switch (layout.schema.type) {
@@ -272,6 +315,7 @@ export class QwpResultColumnView {
         return 8;
       case QWP_COLUMN_TYPE.UUID:
       case QWP_COLUMN_TYPE.DECIMAL128:
+      case QWP_COLUMN_TYPE.INTERVAL:
         return 16;
       case QWP_COLUMN_TYPE.LONG256:
       case QWP_COLUMN_TYPE.DECIMAL256:
@@ -520,6 +564,26 @@ export class QwpResultColumnView {
     );
   }
 
+  /** Lower bound of an INTERVAL value, in the column's {@link intervalUnit}. */
+  getIntervalLo(rowIndex: number): bigint {
+    const { layout, dense } = this.valuePosition(
+      rowIndex,
+      QWP_COLUMN_TYPE.INTERVAL,
+    );
+    return dense < 0 ? 0n : layout.valuesView!.getBigInt64(dense * 16, true);
+  }
+
+  /** Upper bound of an INTERVAL value, in the column's {@link intervalUnit}. */
+  getIntervalHi(rowIndex: number): bigint {
+    const { layout, dense } = this.valuePosition(
+      rowIndex,
+      QWP_COLUMN_TYPE.INTERVAL,
+    );
+    return dense < 0
+      ? 0n
+      : layout.valuesView!.getBigInt64(dense * 16 + 8, true);
+  }
+
   /** Zero-copy encoded ARRAY row, including dimension header. */
   getArrayView(rowIndex: number): Uint8Array | null {
     const layout = this.checkedLayout(rowIndex);
@@ -623,6 +687,12 @@ export class QwpResultColumnView {
           new QwpByteReader(this.getArrayView(rowIndex)!),
           layout.schema.type,
         );
+      case QWP_COLUMN_TYPE.INTERVAL:
+        return {
+          lo: view!.getBigInt64(dense * 16, true),
+          hi: view!.getBigInt64(dense * 16 + 8, true),
+          unit: layout.intervalUnit!,
+        };
       default:
         throw new QwpProtocolError(
           `unsupported QWP result column type: ${String(layout.schema.type)}`,
@@ -804,6 +874,14 @@ export class QwpResultRowView {
     return this.column(columnIndex).getGeohashBits(this._rowIndex);
   }
 
+  getIntervalLo(columnIndex: number): bigint {
+    return this.column(columnIndex).getIntervalLo(this._rowIndex);
+  }
+
+  getIntervalHi(columnIndex: number): bigint {
+    return this.column(columnIndex).getIntervalHi(this._rowIndex);
+  }
+
   /** Zero-copy encoded ARRAY row, including its dimension header. */
   getArrayView(columnIndex: number): Uint8Array | null {
     return this.column(columnIndex).getArrayView(this._rowIndex);
@@ -931,6 +1009,9 @@ export class QwpResultBatchView {
         ...(column.precisionBits === undefined
           ? {}
           : { precisionBits: column.precisionBits }),
+        ...(column.intervalUnit === undefined
+          ? {}
+          : { intervalUnit: column.intervalUnit }),
       })),
     );
   }
@@ -1028,6 +1109,14 @@ function decimalMaxScale(type: QwpColumnType): number {
     default:
       throw new TypeError(`QWP type 0x${type.toString(16)} is not decimal`);
   }
+}
+
+function readIntervalUnit(reader: QwpByteReader): QwpIntervalUnit {
+  const unit = reader.readUint8("interval unit");
+  if (unit > QWP_INTERVAL_UNIT.NANOS) {
+    throw new QwpProtocolError(`interval unit out of range: ${unit}`);
+  }
+  return unit as QwpIntervalUnit;
 }
 
 function readDecimalScale(reader: QwpByteReader, type: QwpColumnType): number {
@@ -1754,6 +1843,12 @@ export class QwpResultBatchDecoder {
     deltaMode: boolean,
     flags: number,
   ): void {
+    if (layout.schema.type === QWP_COLUMN_TYPE.NULL) {
+      // Every row is NULL, and the column has no data on the wire, not even
+      // the null flag.
+      layout.setAllNull();
+      return;
+    }
     this.readNullView(reader, layout);
     const count = layout.nonNullCount;
     const type = layout.schema.type;
@@ -1829,6 +1924,10 @@ export class QwpResultBatchDecoder {
       case QWP_COLUMN_TYPE.DOUBLE_ARRAY:
       case QWP_COLUMN_TYPE.LONG_ARRAY:
         this.readArrayView(reader, layout);
+        return;
+      case QWP_COLUMN_TYPE.INTERVAL:
+        layout.intervalUnit = readIntervalUnit(reader);
+        this.readFixedView(reader, layout, count, 16, "interval values");
         return;
       default:
         throw new QwpProtocolError(
@@ -2040,11 +2139,20 @@ export class QwpResultBatchDecoder {
     deltaMode: boolean,
     flags: number,
   ): QwpResultColumn {
+    if (schema.type === QWP_COLUMN_TYPE.NULL) {
+      // Every row is NULL, and the column has no data on the wire, not even
+      // the null flag.
+      return {
+        ...schema,
+        values: new Array<QwpResultValue>(rowCount).fill(null),
+      };
+    }
     const layout = readNullLayout(reader, rowCount);
     const count = layout.nonNullCount;
     let dense: QwpResultValue[];
     let scale: number | undefined;
     let precisionBits: number | undefined;
+    let intervalUnit: QwpIntervalUnit | undefined;
 
     switch (schema.type) {
       case QWP_COLUMN_TYPE.BOOLEAN: {
@@ -2132,6 +2240,16 @@ export class QwpResultBatchDecoder {
       case QWP_COLUMN_TYPE.LONG_ARRAY:
         dense = fillArray(count, () => readArrayValue(reader, schema.type));
         break;
+      case QWP_COLUMN_TYPE.INTERVAL: {
+        const unit = (intervalUnit = readIntervalUnit(reader));
+        const view = fixedWidthView(reader, count * 16, "interval values");
+        dense = fillArray(count, (index) => ({
+          lo: view.getBigInt64(index * 16, true),
+          hi: view.getBigInt64(index * 16 + 8, true),
+          unit,
+        }));
+        break;
+      }
       default:
         throw new QwpProtocolError(
           `unsupported QWP result column type: ${String(schema.type)}`,
@@ -2143,6 +2261,7 @@ export class QwpResultBatchDecoder {
       values: expandNulls(dense, layout),
       ...(scale === undefined ? {} : { scale }),
       ...(precisionBits === undefined ? {} : { precisionBits }),
+      ...(intervalUnit === undefined ? {} : { intervalUnit }),
     };
   }
 

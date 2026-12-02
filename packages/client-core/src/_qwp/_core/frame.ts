@@ -68,7 +68,25 @@ export function encodeQwpFrame(
   return writer.toUint8Array();
 }
 
+/** Decodes one QWP frame of version 1, the version ingress speaks. */
 export function decodeQwpFrame(bytes: Uint8Array): QwpFrame {
+  // One parameter, as published: `map()` and `Array.from()` pass the index as
+  // a second argument, which a version bound would read, rejecting the frame.
+  return decodeQwpFrameUpTo(bytes, QWP_VERSION);
+}
+
+/**
+ * Decodes one QWP frame of any version from 1 to `maxVersion`. A connection
+ * runs at one version, so its caller checks that each frame carries the
+ * version the connection negotiated.
+ *
+ * @internal The egress decoder reads frames of every version the query
+ * endpoint may negotiate with it. Not re-exported from the `_core` barrel.
+ */
+export function decodeQwpFrameUpTo(
+  bytes: Uint8Array,
+  maxVersion: number,
+): QwpFrame {
   if (bytes.length < QWP_HEADER_SIZE) {
     throw new QwpProtocolError("QWP frame is shorter than its 12-byte header");
   }
@@ -80,7 +98,7 @@ export function decodeQwpFrame(bytes: Uint8Array): QwpFrame {
     );
   }
   const version = reader.readUint8("QWP version");
-  if (version !== QWP_VERSION) {
+  if (version < QWP_VERSION || version > maxVersion) {
     throw new QwpProtocolError(`unsupported QWP version ${version}`);
   }
   const flags = reader.readUint8("QWP flags");
