@@ -62,7 +62,10 @@ export interface QwpResultArrayValue {
 export interface QwpIntervalValue {
   /** Lower bound, inclusive; -2^63 is a NULL bound. */
   lo: bigint;
-  /** Upper bound, inclusive; -2^63 is a NULL bound. */
+  /**
+   * Upper bound: inclusive for TIMESTAMP and TIMESTAMP_NS bounds, exclusive for
+   * a RAW `lo:hi` range; -2^63 is a NULL bound.
+   */
   hi: bigint;
   /** The unit of both bounds, the same for every value of the column. */
   unit: QwpIntervalUnit;
@@ -604,7 +607,10 @@ export class QwpResultColumnView {
     return dense < 0 ? 0n : layout.valuesView!.getBigInt64(dense * 16, true);
   }
 
-  /** Upper bound of an INTERVAL value, in the column's {@link intervalUnit}. */
+  /**
+   * Upper bound of an INTERVAL value, in the column's {@link intervalUnit}:
+   * inclusive for TIMESTAMP and TIMESTAMP_NS bounds, exclusive for a RAW range.
+   */
   getIntervalHi(rowIndex: number): bigint {
     const { layout, dense } = this.valuePosition(
       rowIndex,

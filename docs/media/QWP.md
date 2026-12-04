@@ -1779,9 +1779,11 @@ asks for version 1 alone; `maxVersion` takes only the versions queries speak, 1
 and 3.
 
 - An INTERVAL column, `QWP_COLUMN_TYPE.INTERVAL`, holds `{ lo, hi, unit }` values:
-  two inclusive int64 bounds in the column's `intervalUnit`, which is
+  two int64 bounds in the column's `intervalUnit`, which is
   `QWP_INTERVAL_UNIT.MICROS` for TIMESTAMP bounds, `NANOS` for TIMESTAMP_NS bounds,
-  and `RAW` for the plain integers of the `lo:hi` range that slices arrays. A bound
+  and `RAW` for the plain integers of the `lo:hi` range that slices arrays.
+  TIMESTAMP and TIMESTAMP_NS bounds are both inclusive, but a RAW range includes
+  `lo` and excludes `hi`: `arr[1:3]` takes the first two elements of `arr`. A bound
   of -2^63 is NULL. Views read the bounds with `getIntervalLo()` and
   `getIntervalHi()`.
 - A NULL column, `QWP_COLUMN_TYPE.NULL`, is the type of an untyped NULL, such as
@@ -1806,11 +1808,13 @@ Version 3 also reports the types of other columns as they were declared:
 
 The client does not speak version 2. QuestDB 9.4.0 to 9.4.2 and QuestDB
 Enterprise 3.3.0 to 3.3.1 negotiate it on the query endpoint for an earlier wire
-format, which the client would misread, so it refuses them: a Node query
-connection fails at the upgrade with a `QwpVersionMismatchError` that asks to
-upgrade the server, and the endpoint walk moves on to the next endpoint. A
-browser, which learns the version from the `SERVER_INFO` frame, refuses a version
-2 frame there.
+format, which the client would misread. A Node query connection that asks for
+version 3, the default, therefore fails at the upgrade with a
+`QwpVersionMismatchError` that asks to upgrade the server, and the endpoint walk
+moves on to the next endpoint. Those servers do not read the `qwp_max_version`
+parameter, so a browser connection runs at version 1 there, as a Node one with
+`maxVersion: 1` does, and their version 1 sends no `SERVER_INFO` frame: such a
+connection times out waiting for it, as it always has.
 
 ### Error positions, statistics, row counts and paging
 

@@ -52,8 +52,9 @@ export const QWP_COLUMN_TYPE = {
   BINARY: 0x17,
   IPV4: 0x18,
   /**
-   * Query results only, on a QWP version 3 connection: two int64 bounds, both
-   * inclusive, in the unit of the column ({@link QWP_INTERVAL_UNIT}).
+   * Query results only, on a QWP version 3 connection: two int64 bounds in the
+   * unit of the column ({@link QWP_INTERVAL_UNIT}). TIMESTAMP and TIMESTAMP_NS
+   * bounds are both inclusive; a RAW `lo:hi` range excludes its upper bound.
    */
   INTERVAL: 0x19,
   /**
@@ -75,11 +76,15 @@ export type QwpColumnType =
 
 /** The unit of the bounds of an INTERVAL result column, as the wire names it. */
 export const QWP_INTERVAL_UNIT = {
-  /** Plain integers, as the `lo:hi` range that slices arrays makes them. */
+  /**
+   * Plain integers, the operands of the `lo:hi` range that slices arrays. The
+   * range includes `lo` and excludes `hi`, so `arr[1:3]` takes the first two
+   * elements of `arr`.
+   */
   RAW: 0,
-  /** TIMESTAMP bounds: microseconds since the epoch. */
+  /** TIMESTAMP bounds: microseconds since the epoch, both inclusive. */
   MICROS: 1,
-  /** TIMESTAMP_NS bounds: nanoseconds since the epoch. */
+  /** TIMESTAMP_NS bounds: nanoseconds since the epoch, both inclusive. */
   NANOS: 2,
 } as const;
 

@@ -568,9 +568,10 @@ advertises the `QUERY_DETAILS` capability; see
 servers are handled.
 
 Query results carry INTERVAL and NULL columns on a server that speaks QWP
-version 3, which both runtimes ask for. An INTERVAL value is `{ lo, hi, unit }`,
-two inclusive bounds in microseconds, nanoseconds or plain integers
-(`QWP_INTERVAL_UNIT`), and every value of a NULL column, the type of an untyped
+version 3, which both runtimes ask for. An INTERVAL value is `{ lo, hi, unit }`:
+two bounds in microseconds or nanoseconds, both inclusive, or the plain integers
+of the `lo:hi` range that slices arrays, which excludes `hi`
+(`QWP_INTERVAL_UNIT`). Every value of a NULL column, the type of an untyped
 `NULL`, is `null`. A server that speaks only version 1 fails such a query.
 Version 3 also reports a STRING column as `QWP_COLUMN_TYPE.STRING` rather than
 VARCHAR, and a result column's schema names the `precision` of a DECIMAL column

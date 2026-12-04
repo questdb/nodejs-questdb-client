@@ -422,8 +422,10 @@ export interface QwpNodeWebSocketOptions extends QwpWebSocketConnectOptions {
    *
    * Neither side speaks version 2: QuestDB 9.4.0 to 9.4.2 and QuestDB
    * Enterprise 3.3.0 to 3.3.1 negotiate it for an earlier query wire format,
-   * so a query connection to them fails with a
-   * {@link QwpVersionMismatchError}.
+   * so a query connection that asks them for version 3 fails with a
+   * {@link QwpVersionMismatchError}. Asked for version 1, they answer with a
+   * version 1 that sends no SERVER_INFO frame, and the connection times out
+   * waiting for it.
    */
   maxVersion?: number;
   /** Test hook; defaults to the Node-only `ws` implementation. */
