@@ -1791,6 +1791,19 @@ and 3.
 A server that speaks only version 1 fails a query whose result has a column of
 either type with a `QwpEgressQueryError`, as all servers did before version 3.
 
+Version 3 also reports the types of other columns as they were declared:
+
+- A STRING column, `QWP_COLUMN_TYPE.STRING`, holds `string` values, as a VARCHAR
+  column does, and views read it with the same accessors. Version 1 reports a
+  STRING column as VARCHAR.
+- A DECIMAL column's schema carries its `precision`, the `p` of `DECIMAL(p, s)`,
+  besides the `scale` its values carry. An array column's schema carries its
+  `dimensionality`, the number of dimensions its type declares, which holds even
+  when every value is NULL or the result has no rows; 0 means the type leaves the
+  dimensions open, as the arithmetic on an unset array bind variable does.
+  Materialized columns and column views expose both, which are undefined on a
+  version 1 connection.
+
 The client does not speak version 2. QuestDB 9.4.0 to 9.4.2 and QuestDB
 Enterprise 3.3.0 to 3.3.1 negotiate it on the query endpoint for an earlier wire
 format, which the client would misread, so it refuses them: a Node query

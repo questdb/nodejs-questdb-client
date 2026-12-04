@@ -332,9 +332,12 @@ servers are handled.</p>
 version 3, which both runtimes ask for. An INTERVAL value is <code>{ lo, hi, unit }</code>,
 two inclusive bounds in microseconds, nanoseconds or plain integers
 (<code>QWP_INTERVAL_UNIT</code>), and every value of a NULL column, the type of an untyped
-<code>NULL</code>, is <code>null</code>. A server that speaks only version 1 fails such a query. The
-client refuses QuestDB 9.4.0 to 9.4.2 and Enterprise 3.3.0 to 3.3.1, which
-negotiate version 2 for an earlier query wire format; see
+<code>NULL</code>, is <code>null</code>. A server that speaks only version 1 fails such a query.
+Version 3 also reports a STRING column as <code>QWP_COLUMN_TYPE.STRING</code> rather than
+VARCHAR, and a result column's schema names the <code>precision</code> of a DECIMAL column
+and the <code>dimensionality</code> of an array column. The client refuses QuestDB 9.4.0
+to 9.4.2 and Enterprise 3.3.0 to 3.3.1, which negotiate version 2 for an
+earlier query wire format; see
 <a href="media/QWP.md#interval-and-null-result-columns">QWP.md</a>.</p>
 <p><code>queryTimeoutMs</code> (connect-string key <code>query_timeout_ms</code>) sets the session's
 default query timeout; a per-query <code>timeoutMs</code> overrides it, and zero disables

@@ -5226,6 +5226,139 @@ function intervalAndNullBatch(
   );
 }
 
+/** The type details of `typeDetailsBatch()`, the bytes its descriptors end with. */
+interface TypeDetails {
+  /** The precision of DECIMAL64 `d`. */
+  d?: number;
+  /** The precision of DECIMAL256 `e`. */
+  e?: number;
+  /** The dimensions of DOUBLE_ARRAY `a`. */
+  a?: number;
+  /** The dimensions of LONG_ARRAY `w`. */
+  w?: number;
+}
+
+const VERSION_3_TYPE_DETAILS: TypeDetails = { d: 10, e: 76, a: 2, w: 0 };
+
+/**
+ * A RESULT_BATCH of three rows, as QuestDB sends it on a connection that
+ * negotiated `version`: STRING `s` and VARCHAR `v` holding "", NULL and
+ * "héllo", where version 1 sends `s` as VARCHAR; DECIMAL64 `d` of scale 2
+ * holding 123.45, NULL and -0.01; DECIMAL256 `e` of scale 0 holding 7, then
+ * NULLs; DOUBLE_ARRAY `a`, NULL in every row; LONG_ARRAY `w`, NULL but for a
+ * one-element array of 5 in row 2; and INT `i` holding 1, 2 and 3. The
+ * descriptors of `d`, `e`, `a` and `w` end with `details`, those it has.
+ * Only the first batch of a query, `batchSequence` 0, carries the schema.
+ */
+function typeDetailsBatch(
+  version: number,
+  details: TypeDetails,
+  batchSequence = 0,
+): Uint8Array {
+  const payload = new QwpByteWriter();
+  payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(0n);
+  writeQwpVarint(payload, batchSequence);
+  writeQwpVarint(payload, 0); // empty dictionary delta start
+  writeQwpVarint(payload, 0); // empty dictionary delta count
+  writeQwpVarint(payload, 0); // table name
+  writeQwpVarint(payload, 3); // rows
+  if (batchSequence === 0) {
+    const columns: [string, number, number | undefined][] = [
+      [
+        "s",
+        version === 3 ? QWP_COLUMN_TYPE.STRING : QWP_COLUMN_TYPE.VARCHAR,
+        undefined,
+      ],
+      ["v", QWP_COLUMN_TYPE.VARCHAR, undefined],
+      ["d", QWP_COLUMN_TYPE.DECIMAL64, details.d],
+      ["e", QWP_COLUMN_TYPE.DECIMAL256, details.e],
+      ["a", QWP_COLUMN_TYPE.DOUBLE_ARRAY, details.a],
+      ["w", QWP_COLUMN_TYPE.LONG_ARRAY, details.w],
+      ["i", QWP_COLUMN_TYPE.INT, undefined],
+    ];
+    writeQwpVarint(payload, columns.length);
+    for (const [name, type, detail] of columns) {
+      writeString(payload, name);
+      payload.writeUint8(type);
+      if (detail !== undefined) payload.writeUint8(detail);
+    }
+  }
+  // s and v: row 1 NULL, the offsets, then the bytes of "" and "héllo"
+  for (let column = 0; column < 2; column++) {
+    payload.writeUint8(1).writeUint8(0b010);
+    payload.writeUint32(0).writeUint32(0).writeUint32(6);
+    payload.writeUtf8("héllo");
+  }
+  // d: row 1 NULL, the scale, the values
+  payload.writeUint8(1).writeUint8(0b010).writeUint8(2);
+  payload.writeBigInt64(12345n).writeBigInt64(-1n);
+  // e: rows 1 and 2 NULL, the scale, four words per value
+  payload.writeUint8(1).writeUint8(0b110).writeUint8(0);
+  payload.writeBigInt64(7n).writeBigInt64(0n).writeBigInt64(0n);
+  payload.writeBigInt64(0n);
+  // a: every row NULL, so no values
+  payload.writeUint8(1).writeUint8(0b111);
+  // w: rows 0 and 1 NULL, then one dimension of length 1
+  payload.writeUint8(1).writeUint8(0b011);
+  payload.writeUint8(1).writeInt32(1).writeBigInt64(5n);
+  // i: no NULLs
+  payload.writeUint8(0).writeInt32(1).writeInt32(2).writeInt32(3);
+  return versionedFrame(
+    payload.toUint8Array(),
+    version,
+    QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+    1,
+  );
+}
+
+/**
+ * The columns `decode()` makes of `typeDetailsBatch()`, with the type details
+ * a version 3 schema adds.
+ */
+function expectedTypeDetailsColumns(version: number) {
+  const strings = ["", null, "héllo"];
+  const isVersion3 = version === 3;
+  return [
+    {
+      name: "s",
+      type: isVersion3 ? QWP_COLUMN_TYPE.STRING : QWP_COLUMN_TYPE.VARCHAR,
+      values: strings,
+    },
+    { name: "v", type: QWP_COLUMN_TYPE.VARCHAR, values: strings },
+    {
+      name: "d",
+      type: QWP_COLUMN_TYPE.DECIMAL64,
+      ...(isVersion3 ? { precision: 10 } : {}),
+      scale: 2,
+      values: [
+        { unscaled: 12345n, scale: 2 },
+        null,
+        { unscaled: -1n, scale: 2 },
+      ],
+    },
+    {
+      name: "e",
+      type: QWP_COLUMN_TYPE.DECIMAL256,
+      ...(isVersion3 ? { precision: 76 } : {}),
+      scale: 0,
+      values: [{ unscaled: 7n, scale: 0 }, null, null],
+    },
+    {
+      name: "a",
+      type: QWP_COLUMN_TYPE.DOUBLE_ARRAY,
+      ...(isVersion3 ? { dimensionality: 2 } : {}),
+      values: [null, null, null],
+    },
+    {
+      name: "w",
+      type: QWP_COLUMN_TYPE.LONG_ARRAY,
+      ...(isVersion3 ? { dimensionality: 0 } : {}),
+      values: [null, null, { dimensions: [1], values: [5n] }],
+    },
+    { name: "i", type: QWP_COLUMN_TYPE.INT, values: [1, 2, 3] },
+  ];
+}
+
 /** The INTERVAL value `intervalAndNullBatch()` sends in `row`. */
 function expectedInterval(row: number, unit: QwpIntervalUnit): QwpResultValue {
   return isNullIntervalRow(row)
@@ -5544,5 +5677,150 @@ describe("QWP version 3 result columns", () => {
       }),
     );
     await session.close();
+  });
+
+  it("decodes STRING columns and the type details of a version 3 schema", () => {
+    // Each column's data follows its descriptor's last byte, so a column
+    // decodes right only if every descriptor before it took exactly its bytes.
+    const decoder = new QwpResultBatchDecoder();
+    const batch = decoder.decode(
+      resultBatchMessage(typeDetailsBatch(3, VERSION_3_TYPE_DETAILS)),
+    );
+    expect(batch.columns).toEqual(expectedTypeDetailsColumns(3));
+    expect([...batch.rows()][2]).toEqual([
+      "héllo",
+      "héllo",
+      { unscaled: -1n, scale: 2 },
+      null,
+      null,
+      { dimensions: [1], values: [5n] },
+      3,
+    ]);
+
+    // A continuation batch carries no schema and keeps the details.
+    const next = decoder.decode(
+      resultBatchMessage(typeDetailsBatch(3, VERSION_3_TYPE_DETAILS, 1)),
+    );
+    expect(next.columns).toEqual(expectedTypeDetailsColumns(3));
+  });
+
+  it("reads STRING columns and the type details of a version 3 schema through views", () => {
+    const decoder = new QwpResultBatchDecoder();
+    const batch = decoder.decodeView(
+      resultBatchMessage(typeDetailsBatch(3, VERSION_3_TYPE_DETAILS)),
+    );
+    const string = batch.column(0);
+    expect(string.type).toBe(QWP_COLUMN_TYPE.STRING);
+    expect(string.bytesPerValue).toBe(-1);
+    expect(string.precision).toBeUndefined();
+    expect(string.dimensionality).toBeUndefined();
+    const values = ["", null, "héllo"];
+    for (let row = 0; row < values.length; row++) {
+      expect(string.getString(row)).toBe(values[row]);
+      expect(string.get(row)).toBe(values[row]);
+      expect(batch.row(row).getString(0)).toBe(values[row]);
+      const bytes = string.getUtf8View(row);
+      expect(bytes === null ? null : new TextDecoder().decode(bytes)).toBe(
+        values[row],
+      );
+      expect(batch.row(row).getUtf8View(0)).toEqual(bytes);
+    }
+    expect(new TextDecoder().decode(string.stringBytes())).toBe("héllo");
+    // STRING takes the string accessors only
+    expect(() => string.getBinaryView(0)).toThrow(TypeError);
+    expect(() => string.getSymbol(0)).toThrow(TypeError);
+
+    expect(batch.column(2).precision).toBe(10);
+    expect(batch.column(2).scale).toBe(2);
+    expect(batch.column(3).precision).toBe(76);
+    expect(batch.column(4).dimensionality).toBe(2);
+    expect(batch.column(5).dimensionality).toBe(0);
+    expect(batch.column(5).getArrayDimensionCount(2)).toBe(1);
+    expect(batch.column(6).getInt(2)).toBe(3);
+
+    // A materialized copy equals what decode() makes of the same frame.
+    expect(batch.materialize().columns).toEqual(expectedTypeDetailsColumns(3));
+  });
+
+  it("reads no type details from a version 1 schema", () => {
+    const message = resultBatchMessage(typeDetailsBatch(1, {}));
+    expect(message.version).toBe(1);
+    expect(new QwpResultBatchDecoder().decode(message).columns).toEqual(
+      expectedTypeDetailsColumns(1),
+    );
+    const view = new QwpResultBatchDecoder().decodeView(message);
+    expect(view.column(2).precision).toBeUndefined();
+    expect(view.column(4).dimensionality).toBeUndefined();
+    expect(view.materialize().columns).toEqual(expectedTypeDetailsColumns(1));
+  });
+
+  it("rejects type details the server would never send", () => {
+    const rejects = (details: TypeDetails, error: string | RegExp) => {
+      const message = resultBatchMessage(typeDetailsBatch(3, details));
+      expect(() => new QwpResultBatchDecoder().decode(message)).toThrow(error);
+      expect(() => new QwpResultBatchDecoder().decodeView(message)).toThrow(
+        error,
+      );
+    };
+    // each DECIMAL width holds at most as many digits as its scale may have
+    for (const precision of [0, 19, 255]) {
+      rejects(
+        { ...VERSION_3_TYPE_DETAILS, d: precision },
+        `decimal precision out of range: ${precision} (1 to 18)`,
+      );
+    }
+    for (const precision of [0, 77]) {
+      rejects(
+        { ...VERSION_3_TYPE_DETAILS, e: precision },
+        `decimal precision out of range: ${precision} (1 to 76)`,
+      );
+    }
+    for (const dimensionality of [33, 255]) {
+      rejects(
+        { ...VERSION_3_TYPE_DETAILS, a: dimensionality },
+        `array dimensionality out of range: ${dimensionality} (0 to 32)`,
+      );
+    }
+    // the bounds themselves decode
+    const bounds = new QwpResultBatchDecoder().decode(
+      resultBatchMessage(typeDetailsBatch(3, { d: 18, e: 1, a: 32, w: 1 })),
+    );
+    expect(
+      bounds.columns.map(({ precision, dimensionality }) => ({
+        precision,
+        dimensionality,
+      })),
+    ).toEqual([
+      { precision: undefined, dimensionality: undefined },
+      { precision: undefined, dimensionality: undefined },
+      { precision: 18, dimensionality: undefined },
+      { precision: 1, dimensionality: undefined },
+      { precision: undefined, dimensionality: 32 },
+      { precision: undefined, dimensionality: 1 },
+      { precision: undefined, dimensionality: undefined },
+    ]);
+
+    // A frame that ends where the precision of its only column should be.
+    const payload = new QwpByteWriter();
+    payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(0n);
+    writeQwpVarint(payload, 0); // batch sequence
+    writeQwpVarint(payload, 0); // empty dictionary delta start
+    writeQwpVarint(payload, 0); // empty dictionary delta count
+    writeQwpVarint(payload, 0); // table name
+    writeQwpVarint(payload, 0); // rows
+    writeQwpVarint(payload, 1); // columns
+    writeString(payload, "d");
+    payload.writeUint8(QWP_COLUMN_TYPE.DECIMAL128);
+    const truncated = resultBatchMessage(
+      versionedFrame(
+        payload.toUint8Array(),
+        3,
+        QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+        1,
+      ),
+    );
+    expect(() => new QwpResultBatchDecoder().decode(truncated)).toThrow(
+      /truncated QWP payload while reading decimal precision/,
+    );
   });
 });

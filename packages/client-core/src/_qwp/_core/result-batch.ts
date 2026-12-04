@@ -8,6 +8,7 @@ import {
   QWP_FLAG_ZSTD,
   QWP_INTERVAL_UNIT,
   QWP_MAX_ARRAY_DIMENSION_LENGTH,
+  QWP_MAX_ARRAY_DIMENSIONS,
   QWP_MAX_CELLS_PER_BATCH,
   QWP_MAX_COLUMNS_PER_TABLE,
   QWP_MAX_IDENTIFIER_BYTES,
@@ -28,6 +29,9 @@ const MAX_ARRAY_ELEMENTS = 268_435_327;
 // Matches QuestDB's connection-scoped symbol dictionary limit.
 const MAX_CONNECTION_SYMBOLS = 2_000_000;
 const MAX_ROWS_PER_BATCH = 1_048_576;
+// The first QWP version whose column descriptors carry type details: the
+// precision of a DECIMAL column, the dimensions of an array column.
+const TYPE_DETAILS_VERSION = 3;
 
 export interface QwpDecimalValue {
   unscaled: bigint;
@@ -81,6 +85,19 @@ export type QwpResultValue =
 export interface QwpResultColumnSchema {
   name: string;
   type: QwpColumnType;
+  /**
+   * DECIMAL64/128/256 columns on a QWP version 3 connection: the precision the
+   * column's type declares, the `p` of `DECIMAL(p, s)`. Undefined on a version
+   * 1 connection, whose schema does not carry it.
+   */
+  precision?: number;
+  /**
+   * DOUBLE_ARRAY and LONG_ARRAY columns on a QWP version 3 connection: the
+   * number of dimensions the column's type declares, the same for every row,
+   * NULL rows and empty arrays included, or 0 when the type leaves them open.
+   * Undefined on a version 1 connection, whose schema does not carry it.
+   */
+  dimensionality?: number;
 }
 
 export interface QwpResultColumn extends QwpResultColumnSchema {
@@ -279,6 +296,19 @@ export class QwpResultColumnView {
     return this.layout().scale;
   }
 
+  /** The declared precision of a DECIMAL column, see {@link QwpResultColumnSchema.precision}. */
+  get precision(): number | undefined {
+    return this.layout().schema.precision;
+  }
+
+  /**
+   * The declared dimensions of an array column, see
+   * {@link QwpResultColumnSchema.dimensionality}.
+   */
+  get dimensionality(): number | undefined {
+    return this.layout().schema.dimensionality;
+  }
+
   get precisionBits(): number | undefined {
     return this.layout().precisionBits;
   }
@@ -351,7 +381,7 @@ export class QwpResultColumnView {
     return this.layout().values;
   }
 
-  /** Concatenated VARCHAR/BINARY payload bytes, without copying. */
+  /** Concatenated STRING/VARCHAR/BINARY payload bytes, without copying. */
   stringBytes(): Uint8Array | undefined {
     return this.layout().stringBytes;
   }
@@ -446,11 +476,12 @@ export class QwpResultColumnView {
     return dense < 0 ? 0n : layout.valuesView!.getBigInt64(dense * 8, true);
   }
 
-  /** Zero-copy UTF-8 bytes for a VARCHAR value. */
+  /** Zero-copy UTF-8 bytes for a STRING or VARCHAR value. */
   getUtf8View(rowIndex: number): Uint8Array | null {
     const { layout, dense } = this.valuePosition(
       rowIndex,
       QWP_COLUMN_TYPE.VARCHAR,
+      QWP_COLUMN_TYPE.STRING,
     );
     return dense < 0 ? null : variableWidthValue(layout, dense);
   }
@@ -460,7 +491,7 @@ export class QwpResultColumnView {
     if (layout.schema.type === QWP_COLUMN_TYPE.SYMBOL) {
       return this.getSymbol(rowIndex);
     }
-    this.requireType(layout, QWP_COLUMN_TYPE.VARCHAR);
+    this.requireType(layout, QWP_COLUMN_TYPE.VARCHAR, QWP_COLUMN_TYPE.STRING);
     if (layout.isNull(rowIndex)) return null;
     return decodeUtf8(variableWidthValue(layout, layout.denseIndex(rowIndex)));
   }
@@ -640,6 +671,7 @@ export class QwpResultColumnView {
       case QWP_COLUMN_TYPE.TIMESTAMP_NANOS:
         return view!.getBigInt64(dense * 8, true);
       case QWP_COLUMN_TYPE.VARCHAR:
+      case QWP_COLUMN_TYPE.STRING:
         return decodeUtf8(variableWidthValue(layout, dense));
       case QWP_COLUMN_TYPE.BINARY:
         return variableWidthValue(layout, dense);
@@ -832,7 +864,7 @@ export class QwpResultRowView {
     return this.column(columnIndex).getLong(this._rowIndex);
   }
 
-  /** Zero-copy UTF-8 bytes for a VARCHAR value. */
+  /** Zero-copy UTF-8 bytes for a STRING or VARCHAR value. */
   getUtf8View(columnIndex: number): Uint8Array | null {
     return this.column(columnIndex).getUtf8View(this._rowIndex);
   }
@@ -991,6 +1023,12 @@ export class QwpResultBatchView {
       this.columnViews.map((column) => ({
         name: column.name,
         type: column.type,
+        ...(column.precision === undefined
+          ? {}
+          : { precision: column.precision }),
+        ...(column.dimensionality === undefined
+          ? {}
+          : { dimensionality: column.dimensionality }),
         values:
           column.nonNullCount === this._rowCount &&
           INTEGER_COLUMN_TYPES.has(column.type)
@@ -1108,6 +1146,46 @@ function decimalMaxScale(type: QwpColumnType): number {
       return 76;
     default:
       throw new TypeError(`QWP type 0x${type.toString(16)} is not decimal`);
+  }
+}
+
+/**
+ * Completes a column schema from the type detail a version 3 column descriptor
+ * carries after its type code: the precision of a DECIMAL column, or the
+ * dimensions of an array column, 0 when its type leaves them open. The
+ * descriptors of other types end at the type code.
+ */
+function readColumnSchema(
+  reader: QwpByteReader,
+  name: string,
+  type: QwpColumnType,
+): QwpResultColumnSchema {
+  switch (type) {
+    case QWP_COLUMN_TYPE.DECIMAL64:
+    case QWP_COLUMN_TYPE.DECIMAL128:
+    case QWP_COLUMN_TYPE.DECIMAL256: {
+      const precision = reader.readUint8("decimal precision");
+      // A width holds as many digits as it may have fractional ones.
+      const maximum = decimalMaxScale(type);
+      if (precision < 1 || precision > maximum) {
+        throw new QwpProtocolError(
+          `decimal precision out of range: ${precision} (1 to ${maximum})`,
+        );
+      }
+      return { name, type, precision };
+    }
+    case QWP_COLUMN_TYPE.DOUBLE_ARRAY:
+    case QWP_COLUMN_TYPE.LONG_ARRAY: {
+      const dimensionality = reader.readUint8("array dimensionality");
+      if (dimensionality > QWP_MAX_ARRAY_DIMENSIONS) {
+        throw new QwpProtocolError(
+          `array dimensionality out of range: ${dimensionality} (0 to ${QWP_MAX_ARRAY_DIMENSIONS})`,
+        );
+      }
+      return { name, type, dimensionality };
+    }
+    default:
+      return { name, type };
   }
 }
 
@@ -1793,6 +1871,7 @@ export class QwpResultBatchDecoder {
     const rowCount = readCount(reader, MAX_ROWS_PER_BATCH, "result row count");
 
     if (message.batchSequence === 0n) {
+      const hasTypeDetails = message.version >= TYPE_DETAILS_VERSION;
       const columnCount = readCount(
         reader,
         QWP_MAX_COLUMNS_PER_TABLE,
@@ -1811,7 +1890,9 @@ export class QwpResultBatchDecoder {
             `unsupported QWP result column type: 0x${type.toString(16)}`,
           );
         }
-        return { name, type };
+        return hasTypeDetails
+          ? readColumnSchema(reader, name, type)
+          : { name, type };
       });
     } else if (!this.schema) {
       throw new QwpProtocolError(
@@ -1880,6 +1961,7 @@ export class QwpResultBatchDecoder {
         this.readTimestampView(reader, layout, flags);
         return;
       case QWP_COLUMN_TYPE.VARCHAR:
+      case QWP_COLUMN_TYPE.STRING:
       case QWP_COLUMN_TYPE.BINARY:
         this.readVariableWidthView(reader, layout);
         return;
@@ -2179,6 +2261,7 @@ export class QwpResultBatchDecoder {
         dense = this.readTimestampValues(reader, count, flags);
         break;
       case QWP_COLUMN_TYPE.VARCHAR:
+      case QWP_COLUMN_TYPE.STRING:
         dense = readStringValues(reader, count, false);
         break;
       case QWP_COLUMN_TYPE.BINARY:
