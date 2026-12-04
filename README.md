@@ -575,10 +575,12 @@ of the `lo:hi` range that slices arrays, which excludes `hi`
 `NULL`, is `null`. A server that speaks only version 1 fails such a query.
 Version 3 also reports a STRING column as `QWP_COLUMN_TYPE.STRING` rather than
 VARCHAR, and a result column's schema names the `precision` of a DECIMAL column
-and the `dimensionality` of an array column. The client refuses QuestDB 9.4.0
-to 9.4.2 and Enterprise 3.3.0 to 3.3.1, which negotiate version 2 for an
-earlier query wire format; see
-[QWP.md](QWP.md#interval-and-null-result-columns).
+and the `dimensionality` of an array column. A Node query connection refuses
+QuestDB 9.4.0 to 9.4.2 and Enterprise 3.3.0 to 3.3.1, which answer its request
+for version 3 with version 2, an earlier query wire format. A browser
+connection, or a Node one with `maxVersion: 1`, runs at version 1 there and
+times out waiting for the `SERVER_INFO` frame those servers send only at
+version 2; see [QWP.md](QWP.md#interval-and-null-result-columns).
 
 `queryTimeoutMs` (connect-string key `query_timeout_ms`) sets the session's
 default query timeout; a per-query `timeoutMs` overrides it, and zero disables
