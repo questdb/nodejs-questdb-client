@@ -5,11 +5,13 @@ import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import {
   decodeQwpEgressMessage,
+  decodeQwpFrame,
   encodeQwpFrame,
   encodeQwpGorilla,
   encodeQwpQueryRequest,
   QWP_COLUMN_TYPE,
   QWP_EGRESS_CAPABILITY,
+  QWP_EGRESS_MAX_VERSION,
   QWP_EGRESS_MESSAGE,
   QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
   QWP_FLAG_GORILLA,
@@ -17,17 +19,22 @@ import {
   QWP_DEFAULT_EGRESS_INITIAL_CREDIT,
   QWP_DEFAULT_EGRESS_SERVER_INFO_TIMEOUT_MS,
   QWP_ENCODING_GORILLA,
+  QWP_HEADER_SIZE,
+  QWP_INTERVAL_UNIT,
   QWP_MAX_CELLS_PER_BATCH,
   QWP_MAX_COLUMNS_PER_TABLE,
   QWP_MAX_ZSTD_DECOMPRESSED_SIZE,
   QWP_QUERY_FLAG_COUNT_ROWS,
+  QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
+  QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
   QWP_RESET_MASK_DICTIONARY,
   QWP_STATUS,
+  QWP_VERSION,
   QwpByteReader,
   QwpByteWriter,
   QwpColumnType,
@@ -45,11 +52,14 @@ import {
   QwpResultBatchView,
   QwpResultRowView,
   readQwpVarint,
+  writeQwpFrameHeader,
   writeQwpVarint,
 } from "../../packages/client-core/src/qwp";
 import type {
   QwpEgressQueryOptions,
   QwpEgressViewCallbackControl,
+  QwpIntervalUnit,
+  QwpResultValue,
 } from "../../packages/client-core/src/qwp";
 // Internal: neither package root exports these.
 import {
@@ -179,6 +189,45 @@ function symbolDeltaBatch(
   );
 }
 
+/**
+ * A first RESULT_BATCH of one BINARY column `b`, where a null value is NULL.
+ * Under QWP_QUERY_FLAG_OMIT_BINARY_VALUES the server sends every other value
+ * empty.
+ */
+function binaryResultBatch(
+  requestId: bigint,
+  values: readonly (Uint8Array | null)[],
+): Uint8Array {
+  const payload = new QwpByteWriter();
+  payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(requestId);
+  writeQwpVarint(payload, 0); // batch sequence
+  writeQwpVarint(payload, 0); // empty dictionary delta start
+  writeQwpVarint(payload, 0); // empty dictionary delta count
+  writeQwpVarint(payload, 0); // table name
+  writeQwpVarint(payload, values.length); // rows
+  writeQwpVarint(payload, 1); // columns
+  writeString(payload, "b");
+  payload.writeUint8(QWP_COLUMN_TYPE.BINARY);
+  const nulls = new Uint8Array((values.length + 7) >> 3);
+  values.forEach((value, row) => {
+    if (value === null) nulls[row >> 3] |= 1 << (row & 7);
+  });
+  if (values.includes(null)) payload.writeUint8(1).writeBytes(nulls);
+  else payload.writeUint8(0);
+  // An offset per non-null value after the leading zero, then their bytes.
+  payload.writeUint32(0);
+  let offset = 0;
+  for (const value of values) {
+    if (value !== null) payload.writeUint32((offset += value.length));
+  }
+  for (const value of values) if (value !== null) payload.writeBytes(value);
+  return encodeQwpFrame(
+    payload.toUint8Array(),
+    QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+    1,
+  );
+}
+
 function emptyResultBatch(
   requestId: bigint,
   batchSequence: number,
@@ -229,6 +278,11 @@ function execDone(
   writeQwpVarint(payload, rowsAffected);
   trailer?.(payload);
   return encodeQwpFrame(payload.toUint8Array());
+}
+
+/** The `designated_timestamp:i32` QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP appends. */
+function designatedTimestamp(index: number): TerminalTrailer {
+  return (writer) => void writer.writeInt32(index);
 }
 
 /** The statistics block QWP_QUERY_FLAG_STATS appends. */
@@ -4497,10 +4551,13 @@ describe("QwpEgressSession query details", () => {
   // flag, followed by timeout_ms, to a server that advertises the capability.
   const QUERY_TIMEOUT_CAPABILITY = 0x08;
   const QUERY_TIMEOUT_FLAG = 0x02;
-  const ALL_REPORTS: QwpEgressQueryOptions = {
+  // Every query-details option but the row window.
+  const ALL_DETAILS: QwpEgressQueryOptions = {
     errorPosition: true,
     stats: true,
     countRows: true,
+    designatedTimestamp: true,
+    omitBinaryValues: true,
   };
 
   async function openSession(
@@ -4536,22 +4593,34 @@ describe("QwpEgressSession query details", () => {
       return requestTail(connection.sent[0], query.requestId, "select 1");
     };
 
-    expect(await capture(DETAILS, ALL_REPORTS)).toEqual([
-      QWP_QUERY_FLAG_ERROR_POSITION |
+    // The designated timestamp's 0x80 and the omission of BINARY values'
+    // 0x100 make the flags a two-byte varint.
+    expect(await capture(DETAILS, ALL_DETAILS)).toEqual([
+      0x80 |
+        QWP_QUERY_FLAG_ERROR_POSITION |
         QWP_QUERY_FLAG_STATS |
         QWP_QUERY_FLAG_COUNT_ROWS,
+      (QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP |
+        QWP_QUERY_FLAG_OMIT_BINARY_VALUES) >>
+        7,
+    ]);
+    expect(await capture(DETAILS, { designatedTimestamp: true })).toEqual([
+      0x80, 0x01,
+    ]);
+    expect(await capture(DETAILS, { omitBinaryValues: true })).toEqual([
+      0x80, 0x02,
     ]);
     // The window values follow the flags, skip_rows first; 300 takes two
     // varint bytes.
     // Every flag bit but 0x02, which per-query timeouts own.
     expect(
       await capture(DETAILS, {
-        ...ALL_REPORTS,
+        ...ALL_DETAILS,
         resetDictionary: true,
         skipRows: 300,
         maxRows: 0n,
       }),
-    ).toEqual([0x7d, 0xac, 0x02, 0x00]);
+    ).toEqual([0xfd, 0x03, 0xac, 0x02, 0x00]);
     // Skipping no rows is no row window.
     expect(await capture(DETAILS, { skipRows: 0, maxRows: 5 })).toEqual([
       QWP_QUERY_FLAG_MAX_ROWS,
@@ -4562,11 +4631,11 @@ describe("QwpEgressSession query details", () => {
     // A server without the capability is sent the request it understands,
     // as one without QUERY_FLAGS is for resetDictionary.
     expect(
-      await capture(QWP_EGRESS_CAPABILITY.QUERY_FLAGS, ALL_REPORTS),
+      await capture(QWP_EGRESS_CAPABILITY.QUERY_FLAGS, ALL_DETAILS),
     ).toEqual([]);
     expect(
       await capture(QWP_EGRESS_CAPABILITY.QUERY_FLAGS, {
-        ...ALL_REPORTS,
+        ...ALL_DETAILS,
         resetDictionary: true,
       }),
     ).toEqual([QWP_QUERY_FLAG_RESET_DICTIONARY]);
@@ -4574,10 +4643,10 @@ describe("QwpEgressSession query details", () => {
     expect(
       await capture(
         QWP_EGRESS_CAPABILITY.QUERY_FLAGS | QUERY_TIMEOUT_CAPABILITY,
-        { ...ALL_REPORTS, resetDictionary: true },
+        { ...ALL_DETAILS, resetDictionary: true },
       ),
     ).toEqual([QWP_QUERY_FLAG_RESET_DICTIONARY]);
-    expect(await capture(0, { ...ALL_REPORTS, skipRows: 0 })).toEqual([]);
+    expect(await capture(0, { ...ALL_DETAILS, skipRows: 0 })).toEqual([]);
   });
 
   it("leaves the per-query timeout bits of released clients free", () => {
@@ -4593,6 +4662,8 @@ describe("QwpEgressSession query details", () => {
       QWP_QUERY_FLAG_COUNT_ROWS,
       QWP_QUERY_FLAG_SKIP_ROWS,
       QWP_QUERY_FLAG_MAX_ROWS,
+      QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
+      QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
     ];
     for (const bits of [capabilities, flags]) {
       let union = 0;
@@ -4619,6 +4690,8 @@ describe("QwpEgressSession query details", () => {
     expect(QWP_QUERY_FLAG_COUNT_ROWS).toBe(0x10);
     expect(QWP_QUERY_FLAG_SKIP_ROWS).toBe(0x20);
     expect(QWP_QUERY_FLAG_MAX_ROWS).toBe(0x40);
+    expect(QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP).toBe(0x80);
+    expect(QWP_QUERY_FLAG_OMIT_BINARY_VALUES).toBe(0x100);
   });
 
   it("reports the row count and statistics on a result's completion", async () => {
@@ -4683,6 +4756,144 @@ describe("QwpEgressSession query details", () => {
     await session.close();
   });
 
+  it("reports the designated timestamp on a result's completion", async () => {
+    const { connection, session } = await openSession();
+    const query = await session.query("select * from x", {
+      designatedTimestamp: true,
+      countRows: true,
+      stats: true,
+    });
+    connection.receive(firstResultBatch(query.requestId));
+    connection.receive(
+      resultEnd(query.requestId, 3n, 0n, (writer) => {
+        writeQwpVarint(writer, 3); // rows in the whole result set
+        queryStats([1, 2, 0, 0], false)(writer);
+        designatedTimestamp(1)(writer); // the last trailer
+      }),
+    );
+    for await (const batch of query) expect(batch.rowCount).toBe(3);
+    await expect(query.completion).resolves.toMatchObject({
+      kind: "result-end",
+      totalRows: 3n,
+      rowCount: 3n,
+      stats: { compileNanos: 1n, executeNanos: 2n },
+      designatedTimestamp: 1,
+    });
+
+    // -1: a result without a designated timestamp. The views report it too.
+    const views = await session.queryViews("select * from x", () => undefined, {
+      designatedTimestamp: true,
+    });
+    // The connection's dictionary already holds the first query's two symbols.
+    connection.receive(symbolDeltaBatch(views.requestId, 0, 2, [], 1));
+    connection.receive(
+      resultEnd(views.requestId, 1n, 0n, designatedTimestamp(-1)),
+    );
+    const viewsDone = await views.completion;
+    expect(viewsDone).toMatchObject({
+      kind: "result-end",
+      totalRows: 1n,
+      designatedTimestamp: -1,
+    });
+    expect(viewsDone).not.toHaveProperty("rowCount");
+    expect(viewsDone).not.toHaveProperty("stats");
+
+    // A query that does not ask is sent without the flag, and its baseline
+    // RESULT_END carries none.
+    const plain = await session.query("select * from x");
+    expect(
+      requestTail(connection.sent[2], plain.requestId, "select * from x"),
+    ).toEqual([]);
+    connection.receive(symbolDeltaBatch(plain.requestId, 0, 2, [], 1));
+    connection.receive(resultEnd(plain.requestId, 1n, 0n));
+    for await (const batch of plain) expect(batch.rowCount).toBe(1);
+    expect(await plain.completion).not.toHaveProperty("designatedTimestamp");
+    await session.close();
+  });
+
+  it("asks the server to leave the bytes of BINARY values out", async () => {
+    const { connection, session } = await openSession();
+    const empty = new Uint8Array(0);
+    const query = await session.query("select b from x", {
+      omitBinaryValues: true,
+      countRows: true,
+    });
+    // The flag carries no field of its own.
+    expect(
+      requestTail(connection.sent[0], query.requestId, "select b from x"),
+    ).toEqual([0x80 | QWP_QUERY_FLAG_COUNT_ROWS, 0x02]);
+    // The server sends each non-null value empty and a null as null, and adds
+    // no trailer for the flag.
+    connection.receive(
+      binaryResultBatch(query.requestId, [empty, null, empty]),
+    );
+    connection.receive(
+      resultEnd(query.requestId, 3n, 0n, (writer) => writeQwpVarint(writer, 3)),
+    );
+    const values: unknown[] = [];
+    for await (const batch of query) {
+      for (let row = 0; row < batch.rowCount; row++) {
+        values.push(batch.get(row, 0));
+      }
+    }
+    expect(values).toEqual([empty, null, empty]);
+    await expect(query.completion).resolves.toMatchObject({
+      kind: "result-end",
+      totalRows: 3n,
+      rowCount: 3n,
+    });
+
+    // The views read them the same way.
+    const viewed: unknown[] = [];
+    const views = await session.queryViews(
+      "select b from x",
+      (batch) => {
+        for (let row = 0; row < batch.rowCount; row++) {
+          viewed.push(batch.get(row, 0));
+        }
+      },
+      { omitBinaryValues: true },
+    );
+    expect(
+      requestTail(connection.sent[1], views.requestId, "select b from x"),
+    ).toEqual([0x80, 0x02]);
+    connection.receive(binaryResultBatch(views.requestId, [null, empty]));
+    connection.receive(resultEnd(views.requestId, 2n));
+    await expect(views.completion).resolves.toMatchObject({
+      kind: "result-end",
+      totalRows: 2n,
+    });
+    expect(viewed).toEqual([null, empty]);
+
+    // A query that does not ask is sent without the flag, and gets the bytes.
+    const plain = await session.query("select b from x");
+    expect(
+      requestTail(connection.sent[2], plain.requestId, "select b from x"),
+    ).toEqual([]);
+    connection.receive(
+      binaryResultBatch(plain.requestId, [Uint8Array.of(1, 2, 3), null]),
+    );
+    connection.receive(resultEnd(plain.requestId, 2n));
+    const bytes: unknown[] = [];
+    for await (const batch of plain) {
+      for (let row = 0; row < batch.rowCount; row++) {
+        bytes.push(batch.get(row, 0));
+      }
+    }
+    expect(bytes).toEqual([Uint8Array.of(1, 2, 3), null]);
+
+    // A statement ignores the flag.
+    const insert = await session.query("insert into x values (1)", {
+      omitBinaryValues: true,
+    });
+    connection.receive(execDone(insert.requestId));
+    await expect(insert.completion).resolves.toMatchObject({
+      kind: "exec-done",
+      rowsAffected: 1n,
+    });
+    await session.close();
+  });
+
   it("reports statistics on result views and on a statement's completion", async () => {
     const { connection, session } = await openSession();
     const views = await session.queryViews("select * from x", () => undefined, {
@@ -4701,7 +4912,7 @@ describe("QwpEgressSession query details", () => {
     // A statement ignores the row count and the window, and reports its
     // statistics on EXEC_DONE.
     const insert = await session.query("insert into x values (1)", {
-      ...ALL_REPORTS,
+      ...ALL_DETAILS,
       maxRows: 5,
     });
     connection.receive(
@@ -4720,6 +4931,7 @@ describe("QwpEgressSession query details", () => {
       },
     });
     expect(insertDone).not.toHaveProperty("rowCount");
+    expect(insertDone).not.toHaveProperty("designatedTimestamp");
     await session.close();
   });
 
@@ -4833,7 +5045,7 @@ describe("QwpEgressSession query details", () => {
     for (const options of [
       { maxRows: 10 },
       { skipRows: 5 },
-      { ...ALL_REPORTS, skipRows: 1n, maxRows: 0 },
+      { ...ALL_DETAILS, skipRows: 1n, maxRows: 0 },
       // maxRows: 0 is a window on its own, unlike skipRows: 0 below: such a
       // server would stream every row of a query that asked for none.
       { maxRows: 0 },
@@ -4904,6 +5116,21 @@ describe("QwpEgressSession query details", () => {
       { countRows: false },
       queryStats([1, 2, 3, 4], false),
     ],
+    [
+      "omits a designated timestamp that was asked for",
+      { designatedTimestamp: true },
+      undefined,
+    ],
+    [
+      "adds a designated timestamp nobody asked for",
+      { designatedTimestamp: false },
+      designatedTimestamp(0),
+    ],
+    [
+      "names a designated timestamp no result can have",
+      { designatedTimestamp: true },
+      designatedTimestamp(-2),
+    ],
   ] as const)(
     "fails a session whose RESULT_END %s",
     async (_label, options, trailer) => {
@@ -4922,4 +5149,678 @@ describe("QwpEgressSession query details", () => {
       await session.close();
     },
   );
+});
+
+/** A QWP frame of the given version, as a version 3 query connection gets. */
+function versionedFrame(
+  payload: Uint8Array,
+  version: number,
+  flags = 0,
+  tableCount = 0,
+): Uint8Array {
+  const writer = new QwpByteWriter(QWP_HEADER_SIZE + payload.length);
+  writeQwpFrameHeader(writer, {
+    version,
+    flags,
+    tableCount,
+    payloadLength: payload.length,
+  });
+  writer.writeBytes(payload);
+  return writer.toUint8Array();
+}
+
+/** The row of `intervalAndNullBatch()` whose INTERVAL is NULL. */
+const isNullIntervalRow = (row: number): boolean => row % 3 === 1;
+
+/**
+ * A first RESULT_BATCH of a version 3 connection, of three columns: LONG `x`
+ * holding the row number, NULL `n`, and INTERVAL `i` in `unit`, NULL in every
+ * row `isNullIntervalRow()` names and from 10 times the row to that plus 9 in
+ * the others.
+ */
+function intervalAndNullBatch(
+  rows: number,
+  unit: number,
+  requestId = 0n,
+  version = 3,
+): Uint8Array {
+  const payload = new QwpByteWriter();
+  payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(requestId);
+  writeQwpVarint(payload, 0); // batch sequence
+  writeQwpVarint(payload, 0); // empty dictionary delta start
+  writeQwpVarint(payload, 0); // empty dictionary delta count
+  writeQwpVarint(payload, 0); // table name
+  writeQwpVarint(payload, rows);
+  writeQwpVarint(payload, 3); // columns
+  writeString(payload, "x");
+  payload.writeUint8(QWP_COLUMN_TYPE.LONG);
+  writeString(payload, "n");
+  payload.writeUint8(QWP_COLUMN_TYPE.NULL);
+  writeString(payload, "i");
+  payload.writeUint8(QWP_COLUMN_TYPE.INTERVAL);
+  // x: no NULLs
+  payload.writeUint8(0);
+  for (let row = 0; row < rows; row++) payload.writeBigInt64(BigInt(row));
+  // n: nothing at all
+  // i: the null bitmap, the unit, then the bounds of each non-NULL value
+  const nulls = new Uint8Array(Math.ceil(rows / 8));
+  let hasNulls = false;
+  for (let row = 0; row < rows; row++) {
+    if (isNullIntervalRow(row)) {
+      nulls[row >> 3] |= 1 << (row & 7);
+      hasNulls = true;
+    }
+  }
+  if (hasNulls) payload.writeUint8(1).writeBytes(nulls);
+  else payload.writeUint8(0);
+  payload.writeUint8(unit);
+  for (let row = 0; row < rows; row++) {
+    if (isNullIntervalRow(row)) continue;
+    payload.writeBigInt64(BigInt(row * 10)).writeBigInt64(BigInt(row * 10 + 9));
+  }
+  return versionedFrame(
+    payload.toUint8Array(),
+    version,
+    QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+    1,
+  );
+}
+
+/** The type details of `typeDetailsBatch()`, the bytes its descriptors end with. */
+interface TypeDetails {
+  /** The precision of DECIMAL64 `d`. */
+  d?: number;
+  /** The precision of DECIMAL256 `e`. */
+  e?: number;
+  /** The dimensions of DOUBLE_ARRAY `a`. */
+  a?: number;
+  /** The dimensions of LONG_ARRAY `w`. */
+  w?: number;
+}
+
+const VERSION_3_TYPE_DETAILS: TypeDetails = { d: 10, e: 76, a: 2, w: 0 };
+
+/**
+ * A RESULT_BATCH of three rows, as QuestDB sends it on a connection that
+ * negotiated `version`: STRING `s` and VARCHAR `v` holding "", NULL and
+ * "héllo", where version 1 sends `s` as VARCHAR; DECIMAL64 `d` of scale 2
+ * holding 123.45, NULL and -0.01; DECIMAL256 `e` of scale 0 holding 7, then
+ * NULLs; DOUBLE_ARRAY `a`, NULL in every row; LONG_ARRAY `w`, NULL but for a
+ * one-element array of 5 in row 2; and INT `i` holding 1, 2 and 3. The
+ * descriptors of `d`, `e`, `a` and `w` end with `details`, those it has.
+ * Only the first batch of a query, `batchSequence` 0, carries the schema.
+ */
+function typeDetailsBatch(
+  version: number,
+  details: TypeDetails,
+  batchSequence = 0,
+): Uint8Array {
+  const payload = new QwpByteWriter();
+  payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(0n);
+  writeQwpVarint(payload, batchSequence);
+  writeQwpVarint(payload, 0); // empty dictionary delta start
+  writeQwpVarint(payload, 0); // empty dictionary delta count
+  writeQwpVarint(payload, 0); // table name
+  writeQwpVarint(payload, 3); // rows
+  if (batchSequence === 0) {
+    const columns: [string, number, number | undefined][] = [
+      [
+        "s",
+        version === 3 ? QWP_COLUMN_TYPE.STRING : QWP_COLUMN_TYPE.VARCHAR,
+        undefined,
+      ],
+      ["v", QWP_COLUMN_TYPE.VARCHAR, undefined],
+      ["d", QWP_COLUMN_TYPE.DECIMAL64, details.d],
+      ["e", QWP_COLUMN_TYPE.DECIMAL256, details.e],
+      ["a", QWP_COLUMN_TYPE.DOUBLE_ARRAY, details.a],
+      ["w", QWP_COLUMN_TYPE.LONG_ARRAY, details.w],
+      ["i", QWP_COLUMN_TYPE.INT, undefined],
+    ];
+    writeQwpVarint(payload, columns.length);
+    for (const [name, type, detail] of columns) {
+      writeString(payload, name);
+      payload.writeUint8(type);
+      if (detail !== undefined) payload.writeUint8(detail);
+    }
+  }
+  // s and v: row 1 NULL, the offsets, then the bytes of "" and "héllo"
+  for (let column = 0; column < 2; column++) {
+    payload.writeUint8(1).writeUint8(0b010);
+    payload.writeUint32(0).writeUint32(0).writeUint32(6);
+    payload.writeUtf8("héllo");
+  }
+  // d: row 1 NULL, the scale, the values
+  payload.writeUint8(1).writeUint8(0b010).writeUint8(2);
+  payload.writeBigInt64(12345n).writeBigInt64(-1n);
+  // e: rows 1 and 2 NULL, the scale, four words per value
+  payload.writeUint8(1).writeUint8(0b110).writeUint8(0);
+  payload.writeBigInt64(7n).writeBigInt64(0n).writeBigInt64(0n);
+  payload.writeBigInt64(0n);
+  // a: every row NULL, so no values
+  payload.writeUint8(1).writeUint8(0b111);
+  // w: rows 0 and 1 NULL, then one dimension of length 1
+  payload.writeUint8(1).writeUint8(0b011);
+  payload.writeUint8(1).writeInt32(1).writeBigInt64(5n);
+  // i: no NULLs
+  payload.writeUint8(0).writeInt32(1).writeInt32(2).writeInt32(3);
+  return versionedFrame(
+    payload.toUint8Array(),
+    version,
+    QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+    1,
+  );
+}
+
+/**
+ * The columns `decode()` makes of `typeDetailsBatch()`, with the type details
+ * a version 3 schema adds.
+ */
+function expectedTypeDetailsColumns(version: number) {
+  const strings = ["", null, "héllo"];
+  const isVersion3 = version === 3;
+  return [
+    {
+      name: "s",
+      type: isVersion3 ? QWP_COLUMN_TYPE.STRING : QWP_COLUMN_TYPE.VARCHAR,
+      values: strings,
+    },
+    { name: "v", type: QWP_COLUMN_TYPE.VARCHAR, values: strings },
+    {
+      name: "d",
+      type: QWP_COLUMN_TYPE.DECIMAL64,
+      ...(isVersion3 ? { precision: 10 } : {}),
+      scale: 2,
+      values: [
+        { unscaled: 12345n, scale: 2 },
+        null,
+        { unscaled: -1n, scale: 2 },
+      ],
+    },
+    {
+      name: "e",
+      type: QWP_COLUMN_TYPE.DECIMAL256,
+      ...(isVersion3 ? { precision: 76 } : {}),
+      scale: 0,
+      values: [{ unscaled: 7n, scale: 0 }, null, null],
+    },
+    {
+      name: "a",
+      type: QWP_COLUMN_TYPE.DOUBLE_ARRAY,
+      ...(isVersion3 ? { dimensionality: 2 } : {}),
+      values: [null, null, null],
+    },
+    {
+      name: "w",
+      type: QWP_COLUMN_TYPE.LONG_ARRAY,
+      ...(isVersion3 ? { dimensionality: 0 } : {}),
+      values: [null, null, { dimensions: [1], values: [5n] }],
+    },
+    { name: "i", type: QWP_COLUMN_TYPE.INT, values: [1, 2, 3] },
+  ];
+}
+
+/** The INTERVAL value `intervalAndNullBatch()` sends in `row`. */
+function expectedInterval(row: number, unit: QwpIntervalUnit): QwpResultValue {
+  return isNullIntervalRow(row)
+    ? null
+    : { lo: BigInt(row * 10), hi: BigInt(row * 10 + 9), unit };
+}
+
+function resultBatchMessage(frame: Uint8Array) {
+  const message = decodeQwpEgressMessage(frame);
+  if (message.kind !== "result-batch") throw new Error("unexpected message");
+  return message;
+}
+
+describe("QWP version 3 result columns", () => {
+  it("decodes INTERVAL and NULL columns into values", () => {
+    const rows = 7;
+    const message = resultBatchMessage(
+      intervalAndNullBatch(rows, QWP_INTERVAL_UNIT.NANOS),
+    );
+    expect(message.version).toBe(3);
+    const batch = new QwpResultBatchDecoder().decode(message);
+
+    expect(batch.columns[0].values).toEqual([0n, 1n, 2n, 3n, 4n, 5n, 6n]);
+    // A NULL column carries no unit, scale or precision.
+    expect(batch.columns[1]).toEqual({
+      name: "n",
+      type: QWP_COLUMN_TYPE.NULL,
+      values: new Array(rows).fill(null),
+    });
+    expect(batch.columns[2]).toEqual({
+      name: "i",
+      type: QWP_COLUMN_TYPE.INTERVAL,
+      intervalUnit: QWP_INTERVAL_UNIT.NANOS,
+      values: Array.from({ length: rows }, (_, row) =>
+        expectedInterval(row, QWP_INTERVAL_UNIT.NANOS),
+      ),
+    });
+    expect([...batch.rows()][2]).toEqual([
+      2n,
+      null,
+      { lo: 20n, hi: 29n, unit: QWP_INTERVAL_UNIT.NANOS },
+    ]);
+  });
+
+  it("reads INTERVAL and NULL columns through views", () => {
+    const rows = 7;
+    const decoder = new QwpResultBatchDecoder();
+    const message = resultBatchMessage(
+      intervalAndNullBatch(rows, QWP_INTERVAL_UNIT.MICROS),
+    );
+    const batch = decoder.decodeView(message);
+
+    const nullColumn = batch.column(1);
+    expect(nullColumn.type).toBe(QWP_COLUMN_TYPE.NULL);
+    expect(nullColumn.nonNullCount).toBe(0);
+    expect(nullColumn.bytesPerValue).toBe(-1);
+    expect(nullColumn.valuesBytes()).toBeUndefined();
+    expect(nullColumn.intervalUnit).toBeUndefined();
+    const nullBitmap = nullColumn.nullBitmapBytes()!;
+    expect(nullBitmap.length).toBe(1);
+    for (let row = 0; row < rows; row++) {
+      expect(nullBitmap[0] & (1 << row)).not.toBe(0);
+    }
+    expect([...nullColumn.nonNullIndexView()!]).toEqual(
+      new Array(rows).fill(-1),
+    );
+
+    const interval = batch.column(2);
+    expect(interval.type).toBe(QWP_COLUMN_TYPE.INTERVAL);
+    expect(interval.intervalUnit).toBe(QWP_INTERVAL_UNIT.MICROS);
+    expect(interval.bytesPerValue).toBe(16);
+    expect(interval.nonNullCount).toBe(5);
+    expect(interval.valuesBytes()!.length).toBe(5 * 16);
+
+    for (let row = 0; row < rows; row++) {
+      expect(nullColumn.isNull(row)).toBe(true);
+      expect(nullColumn.get(row)).toBeNull();
+      expect(nullColumn.nonNullIndex(row)).toBe(-1);
+      expect(interval.get(row)).toEqual(
+        expectedInterval(row, QWP_INTERVAL_UNIT.MICROS),
+      );
+      const isNull = isNullIntervalRow(row);
+      expect(interval.isNull(row)).toBe(isNull);
+      expect(interval.getIntervalLo(row)).toBe(isNull ? 0n : BigInt(row * 10));
+      expect(interval.getIntervalHi(row)).toBe(
+        isNull ? 0n : BigInt(row * 10 + 9),
+      );
+      const rowView = batch.row(row);
+      expect(rowView.isNull(1)).toBe(true);
+      expect(rowView.get(1)).toBeNull();
+      expect(rowView.getLong(0)).toBe(BigInt(row));
+      expect(rowView.getIntervalLo(2)).toBe(interval.getIntervalLo(row));
+      expect(rowView.getIntervalHi(2)).toBe(interval.getIntervalHi(row));
+    }
+
+    // The typed accessors of other types refuse the new columns, and the
+    // other way around.
+    expect(() => interval.getLong(0)).toThrow(TypeError);
+    expect(() => batch.column(0).getIntervalLo(0)).toThrow(TypeError);
+    expect(() => nullColumn.getIntervalHi(0)).toThrow(TypeError);
+
+    // A materialized copy equals what decode() makes of the same frame.
+    expect(batch.materialize().columns).toEqual(
+      new QwpResultBatchDecoder().decode(
+        resultBatchMessage(
+          intervalAndNullBatch(rows, QWP_INTERVAL_UNIT.MICROS),
+        ),
+      ).columns,
+    );
+  });
+
+  it("marks every row of a NULL column NULL at any batch size", () => {
+    const decoder = new QwpResultBatchDecoder();
+    // Sizes on both sides of a bitmap byte, of the first scratch allocation
+    // and of a regrown one, then a small batch reusing the large scratch.
+    for (const rows of [0, 1, 7, 8, 9, 127, 128, 129, 5000, 3]) {
+      decoder.resetQuerySchema();
+      const batch = decoder.decodeView(
+        resultBatchMessage(intervalAndNullBatch(rows, QWP_INTERVAL_UNIT.RAW)),
+      );
+      const nullColumn = batch.column(1);
+      expect(nullColumn.rowCount).toBe(rows);
+      expect(nullColumn.nullBitmapBytes()!.length).toBe(Math.ceil(rows / 8));
+      for (let row = 0; row < rows; row++) {
+        expect(nullColumn.isNull(row)).toBe(true);
+        expect(nullColumn.nonNullIndex(row)).toBe(-1);
+        // the column after the NULL one reads from the right bytes
+        expect(batch.column(2).get(row)).toEqual(
+          expectedInterval(row, QWP_INTERVAL_UNIT.RAW),
+        );
+      }
+      batch.release();
+    }
+  });
+
+  it("decodes every INTERVAL unit and rejects one the protocol does not define", () => {
+    for (const unit of Object.values(QWP_INTERVAL_UNIT)) {
+      const message = resultBatchMessage(intervalAndNullBatch(3, unit));
+      expect(
+        new QwpResultBatchDecoder().decode(message).columns[2],
+      ).toMatchObject({
+        intervalUnit: unit,
+      });
+      expect(
+        new QwpResultBatchDecoder().decodeView(message).column(2).intervalUnit,
+      ).toBe(unit);
+    }
+    for (const unit of [3, 255]) {
+      const message = resultBatchMessage(intervalAndNullBatch(3, unit));
+      expect(() => new QwpResultBatchDecoder().decode(message)).toThrow(
+        `interval unit out of range: ${unit}`,
+      );
+      expect(() => new QwpResultBatchDecoder().decodeView(message)).toThrow(
+        `interval unit out of range: ${unit}`,
+      );
+    }
+    // A frame that ends inside the last bound.
+    const truncated = intervalAndNullBatch(3, QWP_INTERVAL_UNIT.MICROS);
+    const message = resultBatchMessage(
+      versionedFrame(
+        truncated.subarray(QWP_HEADER_SIZE, truncated.length - 1),
+        3,
+        QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+        1,
+      ),
+    );
+    expect(() => new QwpResultBatchDecoder().decode(message)).toThrow(
+      /truncated QWP payload while reading interval values/,
+    );
+    expect(() => new QwpResultBatchDecoder().decodeView(message)).toThrow(
+      /truncated QWP payload while reading interval values/,
+    );
+  });
+
+  it("reads egress frames of each version it speaks, and ingress frames of version 1 only", () => {
+    const payload = new QwpByteWriter()
+      .writeUint8(QWP_EGRESS_MESSAGE.CACHE_RESET)
+      .writeUint8(QWP_RESET_MASK_DICTIONARY)
+      .toUint8Array();
+    expect(QWP_EGRESS_MAX_VERSION).toBe(3);
+    for (const version of [1, 3]) {
+      expect(
+        decodeQwpEgressMessage(versionedFrame(payload, version)),
+      ).toMatchObject({ kind: "cache-reset", version });
+    }
+    // Version 2 is the earlier wire format of QuestDB 9.4.0 to 9.4.2.
+    for (const version of [0, 2, 4, 255]) {
+      expect(() =>
+        decodeQwpEgressMessage(versionedFrame(payload, version)),
+      ).toThrow(`unsupported QWP version ${version}`);
+    }
+    expect(decodeQwpFrame(versionedFrame(payload, QWP_VERSION)).version).toBe(
+      1,
+    );
+    for (const version of [2, 3]) {
+      expect(() => decodeQwpFrame(versionedFrame(payload, version))).toThrow(
+        `unsupported QWP version ${version}`,
+      );
+    }
+  });
+
+  it("streams INTERVAL and NULL columns on a version 3 session", async () => {
+    const connection = new FakeConnection();
+    const session = createQwpEgressSession(connection);
+    connection.receive(
+      versionedFrame(serverInfo().subarray(QWP_HEADER_SIZE), 3),
+    );
+    await expect(session.ready).resolves.toMatchObject({ version: 3 });
+
+    const query = await session.query("select x, null n, i from t");
+    connection.receive(
+      intervalAndNullBatch(4, QWP_INTERVAL_UNIT.MICROS, query.requestId),
+    );
+    connection.receive(
+      versionedFrame(
+        resultEnd(query.requestId, 4n).subarray(QWP_HEADER_SIZE),
+        3,
+      ),
+    );
+    const values: (readonly QwpResultValue[])[] = [];
+    for await (const batch of query) values.push(...batch.rows());
+    expect(values).toEqual(
+      Array.from({ length: 4 }, (_, row) => [
+        BigInt(row),
+        null,
+        expectedInterval(row, QWP_INTERVAL_UNIT.MICROS),
+      ]),
+    );
+    await expect(query.completion).resolves.toMatchObject({
+      kind: "result-end",
+      version: 3,
+    });
+    await session.close();
+  });
+
+  it("fails a session whose frame leaves the version it negotiated", async () => {
+    for (const [serverInfoVersion, batchVersion] of [
+      [3, 1],
+      [1, 3],
+    ]) {
+      const connection = new FakeConnection();
+      const session = createQwpEgressSession(connection);
+      connection.receive(
+        versionedFrame(
+          serverInfo().subarray(QWP_HEADER_SIZE),
+          serverInfoVersion,
+        ),
+      );
+      await session.ready;
+      const query = await session.query("select x, null n, i from t");
+      connection.receive(
+        intervalAndNullBatch(
+          4,
+          QWP_INTERVAL_UNIT.MICROS,
+          query.requestId,
+          batchVersion,
+        ),
+      );
+
+      await expect(query.completion).rejects.toThrow(
+        `QWP frame version ${batchVersion} does not match the negotiated version ${serverInfoVersion}`,
+      );
+      await vi.waitFor(() =>
+        expect(connection.closeCalls).toContainEqual({
+          code: 1002,
+          reason: "invalid QWP egress message",
+        }),
+      );
+      await session.close();
+    }
+  });
+
+  it("fails a session whose frame carries version 2 as unsupported, not as a mismatch", async () => {
+    // Version 2 is no version the client speaks, whatever the connection
+    // negotiated: it is the earlier wire format of QuestDB 9.4.0 to 9.4.2.
+    for (const serverInfoVersion of [1, 3]) {
+      const connection = new FakeConnection();
+      const session = createQwpEgressSession(connection);
+      connection.receive(
+        versionedFrame(
+          serverInfo().subarray(QWP_HEADER_SIZE),
+          serverInfoVersion,
+        ),
+      );
+      await session.ready;
+      const query = await session.query("select x, null n, i from t");
+      connection.receive(
+        intervalAndNullBatch(4, QWP_INTERVAL_UNIT.MICROS, query.requestId, 2),
+      );
+
+      await expect(query.completion).rejects.toThrow(
+        "unsupported QWP version 2",
+      );
+      await vi.waitFor(() =>
+        expect(connection.closeCalls).toContainEqual({
+          code: 1002,
+          reason: "invalid QWP egress message",
+        }),
+      );
+      await session.close();
+    }
+  });
+
+  it("fails a session whose SERVER_INFO carries version 2", async () => {
+    const connection = new FakeConnection();
+    const session = createQwpEgressSession(connection);
+    connection.receive(
+      versionedFrame(serverInfo().subarray(QWP_HEADER_SIZE), 2),
+    );
+
+    await expect(session.ready).rejects.toThrow("unsupported QWP version 2");
+    await vi.waitFor(() =>
+      expect(connection.closeCalls).toContainEqual({
+        code: 1002,
+        reason: "invalid QWP egress message",
+      }),
+    );
+    await session.close();
+  });
+
+  it("decodes STRING columns and the type details of a version 3 schema", () => {
+    // Each column's data follows its descriptor's last byte, so a column
+    // decodes right only if every descriptor before it took exactly its bytes.
+    const decoder = new QwpResultBatchDecoder();
+    const batch = decoder.decode(
+      resultBatchMessage(typeDetailsBatch(3, VERSION_3_TYPE_DETAILS)),
+    );
+    expect(batch.columns).toEqual(expectedTypeDetailsColumns(3));
+    expect([...batch.rows()][2]).toEqual([
+      "héllo",
+      "héllo",
+      { unscaled: -1n, scale: 2 },
+      null,
+      null,
+      { dimensions: [1], values: [5n] },
+      3,
+    ]);
+
+    // A continuation batch carries no schema and keeps the details.
+    const next = decoder.decode(
+      resultBatchMessage(typeDetailsBatch(3, VERSION_3_TYPE_DETAILS, 1)),
+    );
+    expect(next.columns).toEqual(expectedTypeDetailsColumns(3));
+  });
+
+  it("reads STRING columns and the type details of a version 3 schema through views", () => {
+    const decoder = new QwpResultBatchDecoder();
+    const batch = decoder.decodeView(
+      resultBatchMessage(typeDetailsBatch(3, VERSION_3_TYPE_DETAILS)),
+    );
+    const string = batch.column(0);
+    expect(string.type).toBe(QWP_COLUMN_TYPE.STRING);
+    expect(string.bytesPerValue).toBe(-1);
+    expect(string.precision).toBeUndefined();
+    expect(string.dimensionality).toBeUndefined();
+    const values = ["", null, "héllo"];
+    for (let row = 0; row < values.length; row++) {
+      expect(string.getString(row)).toBe(values[row]);
+      expect(string.get(row)).toBe(values[row]);
+      expect(batch.row(row).getString(0)).toBe(values[row]);
+      const bytes = string.getUtf8View(row);
+      expect(bytes === null ? null : new TextDecoder().decode(bytes)).toBe(
+        values[row],
+      );
+      expect(batch.row(row).getUtf8View(0)).toEqual(bytes);
+    }
+    expect(new TextDecoder().decode(string.stringBytes())).toBe("héllo");
+    // STRING takes the string accessors only
+    expect(() => string.getBinaryView(0)).toThrow(TypeError);
+    expect(() => string.getSymbol(0)).toThrow(TypeError);
+
+    expect(batch.column(2).precision).toBe(10);
+    expect(batch.column(2).scale).toBe(2);
+    expect(batch.column(3).precision).toBe(76);
+    expect(batch.column(4).dimensionality).toBe(2);
+    expect(batch.column(5).dimensionality).toBe(0);
+    expect(batch.column(5).getArrayDimensionCount(2)).toBe(1);
+    expect(batch.column(6).getInt(2)).toBe(3);
+
+    // A materialized copy equals what decode() makes of the same frame.
+    expect(batch.materialize().columns).toEqual(expectedTypeDetailsColumns(3));
+  });
+
+  it("reads no type details from a version 1 schema", () => {
+    const message = resultBatchMessage(typeDetailsBatch(1, {}));
+    expect(message.version).toBe(1);
+    expect(new QwpResultBatchDecoder().decode(message).columns).toEqual(
+      expectedTypeDetailsColumns(1),
+    );
+    const view = new QwpResultBatchDecoder().decodeView(message);
+    expect(view.column(2).precision).toBeUndefined();
+    expect(view.column(4).dimensionality).toBeUndefined();
+    expect(view.materialize().columns).toEqual(expectedTypeDetailsColumns(1));
+  });
+
+  it("rejects type details the server would never send", () => {
+    const rejects = (details: TypeDetails, error: string | RegExp) => {
+      const message = resultBatchMessage(typeDetailsBatch(3, details));
+      expect(() => new QwpResultBatchDecoder().decode(message)).toThrow(error);
+      expect(() => new QwpResultBatchDecoder().decodeView(message)).toThrow(
+        error,
+      );
+    };
+    // each DECIMAL width holds at most as many digits as its scale may have
+    for (const precision of [0, 19, 255]) {
+      rejects(
+        { ...VERSION_3_TYPE_DETAILS, d: precision },
+        `decimal precision out of range: ${precision} (1 to 18)`,
+      );
+    }
+    for (const precision of [0, 77]) {
+      rejects(
+        { ...VERSION_3_TYPE_DETAILS, e: precision },
+        `decimal precision out of range: ${precision} (1 to 76)`,
+      );
+    }
+    for (const dimensionality of [33, 255]) {
+      rejects(
+        { ...VERSION_3_TYPE_DETAILS, a: dimensionality },
+        `array dimensionality out of range: ${dimensionality} (0 to 32)`,
+      );
+    }
+    // the bounds themselves decode
+    const bounds = new QwpResultBatchDecoder().decode(
+      resultBatchMessage(typeDetailsBatch(3, { d: 18, e: 1, a: 32, w: 1 })),
+    );
+    expect(
+      bounds.columns.map(({ precision, dimensionality }) => ({
+        precision,
+        dimensionality,
+      })),
+    ).toEqual([
+      { precision: undefined, dimensionality: undefined },
+      { precision: undefined, dimensionality: undefined },
+      { precision: 18, dimensionality: undefined },
+      { precision: 1, dimensionality: undefined },
+      { precision: undefined, dimensionality: 32 },
+      { precision: undefined, dimensionality: 1 },
+      { precision: undefined, dimensionality: undefined },
+    ]);
+
+    // A frame that ends where the precision of its only column should be.
+    const payload = new QwpByteWriter();
+    payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(0n);
+    writeQwpVarint(payload, 0); // batch sequence
+    writeQwpVarint(payload, 0); // empty dictionary delta start
+    writeQwpVarint(payload, 0); // empty dictionary delta count
+    writeQwpVarint(payload, 0); // table name
+    writeQwpVarint(payload, 0); // rows
+    writeQwpVarint(payload, 1); // columns
+    writeString(payload, "d");
+    payload.writeUint8(QWP_COLUMN_TYPE.DECIMAL128);
+    const truncated = resultBatchMessage(
+      versionedFrame(
+        payload.toUint8Array(),
+        3,
+        QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+        1,
+      ),
+    );
+    expect(() => new QwpResultBatchDecoder().decode(truncated)).toThrow(
+      /truncated QWP payload while reading decimal precision/,
+    );
+  });
 });

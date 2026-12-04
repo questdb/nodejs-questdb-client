@@ -1,6 +1,23 @@
 /** ASCII `QWP1`, represented as its little-endian uint32 value. */
 export const QWP_MAGIC = 0x31505751;
+/**
+ * The first QWP protocol version, and the only one ingress speaks. The query
+ * endpoint negotiates up to {@link QWP_EGRESS_MAX_VERSION}.
+ */
 export const QWP_VERSION = 1;
+/**
+ * The highest QWP version this client asks the query endpoint for. Version 3
+ * adds the INTERVAL and NULL result column types; a server that speaks only
+ * version 1 negotiates that, and fails a query whose result has a column of
+ * either type. Version 3 also keeps STRING result columns apart from VARCHAR,
+ * and its schemas carry the precision of DECIMAL columns and the dimensions
+ * of array columns.
+ *
+ * The client does not speak version 2: QuestDB 9.4.0 to 9.4.2 and QuestDB
+ * Enterprise 3.3.0 to 3.3.1 negotiate it for an earlier query wire format,
+ * which the client would misread, so it fails to connect to them.
+ */
+export const QWP_EGRESS_MAX_VERSION = 3;
 export const QWP_HEADER_SIZE = 12;
 
 export const QWP_FLAG_DEFER_COMMIT = 0x01;
@@ -34,10 +51,45 @@ export const QWP_COLUMN_TYPE = {
   CHAR: 0x16,
   BINARY: 0x17,
   IPV4: 0x18,
+  /**
+   * Query results only, on a QWP version 3 connection: two int64 bounds in the
+   * unit of the column ({@link QWP_INTERVAL_UNIT}). TIMESTAMP and TIMESTAMP_NS
+   * bounds are both inclusive; a RAW `lo:hi` range excludes its upper bound.
+   */
+  INTERVAL: 0x19,
+  /**
+   * Query results only, on a QWP version 3 connection: the type of an untyped
+   * NULL, such as the `NULL` and `NaN` literals, whose every value is NULL.
+   * The column has no data on the wire.
+   */
+  NULL: 0x1a,
+  /**
+   * Query results only, on a QWP version 3 connection: QuestDB's UTF-16
+   * STRING type, as UTF-8 on the wire, in the layout of VARCHAR. A version 1
+   * connection sends STRING columns as VARCHAR.
+   */
+  STRING: 0x1b,
 } as const;
 
 export type QwpColumnType =
   (typeof QWP_COLUMN_TYPE)[keyof typeof QWP_COLUMN_TYPE];
+
+/** The unit of the bounds of an INTERVAL result column, as the wire names it. */
+export const QWP_INTERVAL_UNIT = {
+  /**
+   * Plain integers, the operands of the `lo:hi` range that slices arrays. The
+   * range includes `lo` and excludes `hi`, so `arr[1:3]` takes the first two
+   * elements of `arr`.
+   */
+  RAW: 0,
+  /** TIMESTAMP bounds: microseconds since the epoch, both inclusive. */
+  MICROS: 1,
+  /** TIMESTAMP_NS bounds: nanoseconds since the epoch, both inclusive. */
+  NANOS: 2,
+} as const;
+
+export type QwpIntervalUnit =
+  (typeof QWP_INTERVAL_UNIT)[keyof typeof QWP_INTERVAL_UNIT];
 
 export const QWP_ENCODING_UNCOMPRESSED = 0x00;
 export const QWP_ENCODING_GORILLA = 0x01;
@@ -93,8 +145,9 @@ export const QWP_EGRESS_CAPABILITY = {
   COMPRESSION: 0x00000004,
   /**
    * The server honours the query-details bits of `query_flags`: error
-   * positions, execution statistics, row counts and row windows. A server
-   * without it ignores those bits and answers with the baseline frames.
+   * positions, execution statistics, row counts, row windows, designated
+   * timestamps and BINARY values without their bytes. A server without it
+   * ignores those bits and answers with the baseline frames.
    */
   QUERY_DETAILS: 0x00000010,
 } as const;
@@ -143,6 +196,20 @@ export const QWP_QUERY_FLAG_SKIP_ROWS = 0x20;
  * QWP_QUERY_FLAG_SKIP_ROWS is set too. Zero streams only the schema.
  */
 export const QWP_QUERY_FLAG_MAX_ROWS = 0x40;
+/**
+ * `query_flags` bit: RESULT_END ends with `designated_timestamp:i32`, after the
+ * statistics block when QWP_QUERY_FLAG_STATS is set too: the zero-based index
+ * of the result column that is the designated timestamp, or -1 when the
+ * result has none.
+ */
+export const QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP = 0x80;
+/**
+ * `query_flags` bit: every RESULT_BATCH of the query carries each non-null
+ * BINARY value empty, zero bytes long, and a null as null, in the usual layout
+ * of the column. The server leaves the bytes out, as `/exec` does, which sends
+ * every BINARY value as `[]`. The flag adds no request field and no trailer.
+ */
+export const QWP_QUERY_FLAG_OMIT_BINARY_VALUES = 0x100;
 export const QWP_RESET_MASK_DICTIONARY = 0x01;
 
 export const QWP_SERVER_ROLE = {

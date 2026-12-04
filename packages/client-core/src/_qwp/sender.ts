@@ -390,6 +390,13 @@ function stagedColumnBytes(column: StagedColumn): number {
       const array = column.value as QwpArrayValue;
       return array.values.length * 8;
     }
+    // Types of query results, which no writer column stages.
+    case QWP_COLUMN_TYPE.INTERVAL:
+    case QWP_COLUMN_TYPE.NULL:
+    case QWP_COLUMN_TYPE.STRING:
+      throw new Error(
+        `QWP column type 0x${column.type.toString(16)} is for query results only`,
+      );
   }
 }
 

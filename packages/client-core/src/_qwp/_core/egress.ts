@@ -2,15 +2,17 @@ import { encodeUtf8, QwpByteReader, QwpByteWriter } from "./bytes";
 import { encodeQwpBinds, QwpBindSetter } from "./binds";
 import {
   QWP_EGRESS_CAPABILITY,
+  QWP_EGRESS_MAX_VERSION,
   QWP_EGRESS_MESSAGE,
   QWP_MAX_COLUMNS_PER_TABLE,
   QWP_QUERY_FLAG_COUNT_ROWS,
+  QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
 } from "./constants";
-import { decodeQwpFrame, QwpFrameHeader } from "./frame";
+import { decodeQwpFrameUpTo, QwpFrameHeader } from "./frame";
 import { QwpProtocolError } from "./errors";
 import { readQwpVarint, writeQwpVarint } from "./varint";
 
@@ -114,6 +116,12 @@ export interface QwpResultEndMessage extends QwpFrameHeader {
   rowCount?: bigint;
   /** Present when the query asked for it (`QWP_QUERY_FLAG_STATS`). */
   stats?: QwpQueryStats;
+  /**
+   * Index of the result column that is the designated timestamp, in the
+   * schema of the first RESULT_BATCH, or -1 when the result has none. Present
+   * when the query asked for it (`QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP`).
+   */
+  designatedTimestamp?: number;
 }
 
 export interface QwpQueryErrorMessage extends QwpFrameHeader {
@@ -363,10 +371,28 @@ function readQueryStats(reader: QwpByteReader): QwpQueryStats {
 }
 
 /**
- * Decodes one QWP-framed server-to-client egress message. RESULT_END, EXEC_DONE
- * and QUERY_ERROR are read without the trailers that query-details flags add,
- * and rejected if they carry any: decode the responses to a request sent with
- * those flags with {@link decodeQwpEgressMessageWithQueryFlags}.
+ * Reads the `designated_timestamp:i32` trailer: a column index, or -1 when the
+ * result has no designated timestamp. Anything else names no column.
+ */
+function readDesignatedTimestamp(reader: QwpByteReader): number {
+  const index = reader.readInt32("designated timestamp");
+  if (index < -1 || index >= QWP_MAX_COLUMNS_PER_TABLE) {
+    throw new QwpProtocolError(
+      `designated timestamp ${index} is not a result column index or -1`,
+    );
+  }
+  return index;
+}
+
+/**
+ * Decodes one QWP-framed server-to-client egress message of a version this
+ * client speaks: 1, or 3, {@link QWP_EGRESS_MAX_VERSION}. The message's
+ * `version` names it. A frame of version 2, which QuestDB 9.4.0 to 9.4.2
+ * negotiate for an earlier wire format, is rejected as unsupported.
+ * RESULT_END, EXEC_DONE and QUERY_ERROR are read without the trailers that
+ * query-details flags add, and rejected if they carry any: decode the
+ * responses to a request sent with those flags with
+ * {@link decodeQwpEgressMessageWithQueryFlags}.
  */
 export function decodeQwpEgressMessage(bytes: Uint8Array): QwpEgressMessage {
   // One parameter, as published: `map()` and `Array.from()` pass the index as
@@ -380,10 +406,10 @@ export function decodeQwpEgressMessage(bytes: Uint8Array): QwpEgressMessage {
  * QUERY_REQUEST sent with `queryFlags`.
  *
  * The flags decide the trailers RESULT_END, EXEC_DONE and QUERY_ERROR end with
- * -- the row count, the statistics and the error position -- which are read
- * into the message and must be the last bytes of the frame. Other messages do
- * not depend on them, and with no flags set this decodes as
- * {@link decodeQwpEgressMessage} does.
+ * -- the row count, the statistics, the designated timestamp and the error
+ * position -- which are read into the message and must be the last bytes of
+ * the frame. Other messages do not depend on them, and with no flags set this
+ * decodes as {@link decodeQwpEgressMessage} does.
  */
 export function decodeQwpEgressMessageWithQueryFlags(
   bytes: Uint8Array,
@@ -410,7 +436,7 @@ function decodeEgressMessage(
   queryFlags: bigint,
   readTrailers: boolean,
 ): QwpEgressMessage {
-  const frame = decodeQwpFrame(bytes);
+  const frame = decodeQwpFrameUpTo(bytes, QWP_EGRESS_MAX_VERSION);
   const reader = new QwpByteReader(frame.payload);
   const messageKind = reader.readUint8("egress message kind");
   const header: QwpFrameHeader = {
@@ -486,6 +512,9 @@ function decodeEgressMessage(
         }
         if (hasQueryFlag(queryFlags, QWP_QUERY_FLAG_STATS)) {
           end.stats = readQueryStats(reader);
+        }
+        if (hasQueryFlag(queryFlags, QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP)) {
+          end.designatedTimestamp = readDesignatedTimestamp(reader);
         }
         reader.expectEnd("RESULT_END");
       }

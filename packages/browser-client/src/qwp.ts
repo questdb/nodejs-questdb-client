@@ -40,6 +40,7 @@ import {
   encodeQwpAcceptEncoding,
   isQwpDurableAckWebSocketProtocol,
   QwpEgressCompression,
+  QWP_EGRESS_MAX_VERSION,
   QWP_VERSION,
 } from "../../client-core/src/_qwp/_core";
 import {
@@ -497,6 +498,8 @@ function serviceAccountSql(serviceAccount: string | undefined): string {
 const QWP_BROWSER_HANDSHAKE_PARAM = "qwp_browser_handshake";
 const QWP_ACCEPT_ENCODING_PARAM = "qwp_accept_encoding";
 const QWP_MAX_BATCH_ROWS_PARAM = "qwp_max_batch_rows";
+/** The browser carrier of `X-QWP-Max-Version`, which a browser cannot set. */
+const QWP_MAX_VERSION_PARAM = "qwp_max_version";
 /** The browser carrier of `X-QWP-Owned-By`, which a browser cannot set. */
 const QWP_OWNED_BY_PARAM = "qwp_owned_by";
 /** The upgrade parameters this client adds, none of which REST reads. */
@@ -504,6 +507,7 @@ const QWP_NEGOTIATION_PARAMS = [
   QWP_BROWSER_HANDSHAKE_PARAM,
   QWP_ACCEPT_ENCODING_PARAM,
   QWP_MAX_BATCH_ROWS_PARAM,
+  QWP_MAX_VERSION_PARAM,
   QWP_OWNED_BY_PARAM,
 ] as const;
 
@@ -1254,7 +1258,13 @@ function connectQwpBrowserEgressEndpoint(
     options.compressionLevel ?? 1,
   );
   const maxBatchRows = validateQwpMaxBatchRows(options.maxBatchRows);
-  let requestEndpoint: string | URL = endpoint;
+  // Asks for the highest query version this client speaks. A server that
+  // does not know the parameter ignores it and runs at version 1.
+  let requestEndpoint: string | URL = browserNegotiationUrl(
+    endpoint,
+    QWP_MAX_VERSION_PARAM,
+    String(QWP_EGRESS_MAX_VERSION),
+  );
   if (acceptEncoding !== undefined) {
     requestEndpoint = browserNegotiationUrl(
       requestEndpoint,
@@ -1278,6 +1288,8 @@ function connectQwpBrowserEgressEndpoint(
     false,
     signal,
     () => ({
+      // A browser cannot read the X-QWP-Version header: the egress routing
+      // replaces this with the version the SERVER_INFO frame carries.
       qwpVersion: QWP_VERSION,
       negotiatedCompression: { codec: "raw", level: 0 },
     }),
