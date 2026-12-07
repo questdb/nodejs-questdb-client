@@ -8397,7 +8397,6 @@ describe("QWP egress reconnect and replay", () => {
       return encodeQwpFrame(payload.toUint8Array());
     }
 
-    /** Opens a session whose endpoints advertise the given capabilities. */
     /**
      * A session whose endpoints advertise `capabilities` and negotiate
      * `versions`, version 1 where it names none.
