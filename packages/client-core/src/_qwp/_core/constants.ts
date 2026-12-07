@@ -145,13 +145,14 @@ export const QWP_EGRESS_CAPABILITY = {
   COMPRESSION: 0x00000004,
   /**
    * The server honours the query-details bits of `query_flags`: error
-   * positions, execution statistics, row counts and row windows, and, on a
-   * QWP version 3 connection, designated timestamps and BINARY values without
+   * positions, execution statistics, row counts and row windows, and, if it
+   * speaks QWP version 3, designated timestamps and BINARY values without
    * their bytes. Those two came with version 3, after the capability: a
-   * server that advertises it on a version 1 connection ignores their bits,
-   * so set them only when SERVER_INFO carries version 3. A server without the
-   * capability ignores every query-details bit and answers with the baseline
-   * frames.
+   * server that advertises it but speaks only version 1 ignores their bits,
+   * and its version 1 SERVER_INFO looks like that of a newer server asked for
+   * version 1, so set them only when SERVER_INFO carries version 3. A server
+   * without the capability ignores every query-details bit and answers with
+   * the baseline frames.
    */
   QUERY_DETAILS: 0x00000010,
 } as const;
@@ -169,8 +170,8 @@ export const QWP_QUERY_FLAG_RESET_DICTIONARY = 0x01;
 // after `query_flags` in ascending order of the flag bits, so `timeout_ms`
 // goes ahead of `skip_rows` and `max_rows`.
 // The query-details bits below take effect only where SERVER_INFO advertises
-// QWP_EGRESS_CAPABILITY.QUERY_DETAILS, and the last two only where it also
-// carries QWP version 3.
+// QWP_EGRESS_CAPABILITY.QUERY_DETAILS, and the last two only on a server that
+// speaks QWP version 3: set those only where SERVER_INFO also carries it.
 /**
  * `query_flags` bit: QUERY_ERROR carries the bare message, without the `[n]`
  * prefix of the baseline frame, and ends with `position:i32`, the UTF-16
@@ -206,7 +207,7 @@ export const QWP_QUERY_FLAG_MAX_ROWS = 0x40;
  * statistics block when QWP_QUERY_FLAG_STATS is set too: the zero-based index
  * of the result column that is the designated timestamp, or -1 when the
  * result has none. Set it only on a QWP version 3 connection: a server that
- * advertises QUERY_DETAILS on a version 1 connection ignores it, and its
+ * advertises QUERY_DETAILS but speaks only version 1 ignores it, and its
  * RESULT_END then carries no such trailer.
  */
 export const QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP = 0x80;
@@ -216,7 +217,7 @@ export const QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP = 0x80;
  * of the column. The server leaves the bytes out, as `/exec` does, which sends
  * every BINARY value as `[]`. The flag adds no request field and no trailer.
  * Set it only on a QWP version 3 connection: a server that advertises
- * QUERY_DETAILS on a version 1 connection ignores it, and sends the bytes.
+ * QUERY_DETAILS but speaks only version 1 ignores it, and sends the bytes.
  */
 export const QWP_QUERY_FLAG_OMIT_BINARY_VALUES = 0x100;
 export const QWP_RESET_MASK_DICTIONARY = 0x01;

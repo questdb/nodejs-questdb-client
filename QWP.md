@@ -1934,8 +1934,9 @@ BINARY values of `RESULT_BATCH`, whose layout stays the same. Unlike the
 session, these functions do not check what the server supports: set
 `QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP` and `QWP_QUERY_FLAG_OMIT_BINARY_VALUES`
 only when `SERVER_INFO` carries version 3 besides `QUERY_DETAILS`. A server that
-advertises `QUERY_DETAILS` on a version 1 connection ignores both, and its
-`RESULT_END` then lacks the `designated_timestamp` trailer the decoder reads.
+advertises `QUERY_DETAILS` but speaks only version 1 ignores both, so its
+`RESULT_END` lacks the `designated_timestamp` trailer the decoder reads, and its
+version 1 `SERVER_INFO` looks like that of a newer server asked for version 1.
 `decodeQwpEgressMessage(bytes)` keeps its single parameter, so it stays safe to
 pass straight to `map()`, and rejects those trailers.
 

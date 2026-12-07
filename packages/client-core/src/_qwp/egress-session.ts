@@ -221,7 +221,9 @@ export interface QwpEgressQueryOptions {
    * none, as QuestDB's `/exec` reports it in `timestamp`. Ignored by
    * statements, and silently omitted when the server does not advertise
    * QUERY_DETAILS or the connection negotiated a QWP version below 3: a
-   * server that advertises QUERY_DETAILS at version 1 predates the option.
+   * server that advertises QUERY_DETAILS but speaks only version 1 predates
+   * the option, and its connections look like those of a newer server asked
+   * for version 1.
    */
   designatedTimestamp?: boolean;
   /**
