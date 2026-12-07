@@ -563,7 +563,8 @@ adds the index of the result's designated timestamp column as
 like SQL `LIMIT`, and `omitBinaryValues: true` leaves the bytes of BINARY values
 out, as `/exec` does: each non-null value arrives empty. These options need a
 server that
-advertises the `QUERY_DETAILS` capability; see
+advertises the `QUERY_DETAILS` capability, and `designatedTimestamp` and
+`omitBinaryValues` a QWP version 3 connection too; see
 [QWP.md](QWP.md#error-positions-statistics-row-counts-and-paging) for how older
 servers are handled.
 

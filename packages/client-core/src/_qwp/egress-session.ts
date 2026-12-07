@@ -220,7 +220,8 @@ export interface QwpEgressQueryOptions {
    * column's index in the schema of the first batch, or -1 when the result has
    * none, as QuestDB's `/exec` reports it in `timestamp`. Ignored by
    * statements, and silently omitted when the server does not advertise
-   * QUERY_DETAILS.
+   * QUERY_DETAILS or the connection negotiated a QWP version below 3: a
+   * server that advertises QUERY_DETAILS at version 1 predates the option.
    */
   designatedTimestamp?: boolean;
   /**
@@ -229,8 +230,9 @@ export interface QwpEgressQueryOptions {
    * non-null BINARY value then arrives empty, zero bytes long, and a null as
    * null; the other columns are unchanged. The server neither copies nor
    * sends the bytes. Ignored by statements, and silently omitted when the
-   * server does not advertise QUERY_DETAILS, which then sends the values in
-   * full.
+   * server does not advertise QUERY_DETAILS or the connection negotiated a
+   * QWP version below 3, as for `designatedTimestamp`: the server then sends
+   * the values in full.
    */
   omitBinaryValues?: boolean;
   /**
@@ -298,6 +300,13 @@ export const QWP_DEFAULT_EGRESS_BUFFER_POOL_SIZE = 4;
 const MAX_UINT64 = 0xffffffffffffffffn;
 /** No RESULT_BATCH has been decoded yet; batch sequences start at zero. */
 const NO_DECODED_BATCH = -1n;
+/**
+ * The first QWP version whose servers honour the designated timestamp and the
+ * omission of BINARY values. Servers that advertise QUERY_DETAILS shipped
+ * before them, negotiate version 1, and would ignore both flags, ending a
+ * result without the `designated_timestamp` trailer the client would read.
+ */
+const VERSION_3_QUERY_FLAGS_VERSION = 3;
 function validateOptionalTimeout(
   value: number | undefined,
   name: string,
@@ -2379,11 +2388,15 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       if (request.errorPosition) queryFlags |= QWP_QUERY_FLAG_ERROR_POSITION;
       if (request.stats) queryFlags |= QWP_QUERY_FLAG_STATS;
       if (request.countRows) queryFlags |= QWP_QUERY_FLAG_COUNT_ROWS;
-      if (request.designatedTimestamp) {
-        queryFlags |= QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP;
-      }
-      if (request.omitBinaryValues) {
-        queryFlags |= QWP_QUERY_FLAG_OMIT_BINARY_VALUES;
+      // These two came with version 3: below it they are dropped, as the
+      // reports above are without QUERY_DETAILS.
+      if (serverInfo.version >= VERSION_3_QUERY_FLAGS_VERSION) {
+        if (request.designatedTimestamp) {
+          queryFlags |= QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP;
+        }
+        if (request.omitBinaryValues) {
+          queryFlags |= QWP_QUERY_FLAG_OMIT_BINARY_VALUES;
+        }
       }
       if (request.skipRows !== undefined) {
         queryFlags |= QWP_QUERY_FLAG_SKIP_ROWS;

@@ -1902,7 +1902,10 @@ The client drops `errorPosition`, `stats`, `countRows`, `designatedTimestamp`
 and `omitBinaryValues` on an endpoint without `QUERY_DETAILS`, as it drops
 `resetDictionary` on one without `QUERY_FLAGS`, so they are safe during a
 rolling upgrade: the reports are simply absent, and BINARY values arrive in
-full. A row
+full. `designatedTimestamp` and `omitBinaryValues` came with QWP version 3,
+after servers with `QUERY_DETAILS` had shipped, so the client also drops them
+on a connection that negotiated version 1: such a server would ignore them.
+A row
 window cannot be dropped that way, because such a server would stream the whole
 result. A query with a positive `skipRows` or any `maxRows` therefore rejects with
 `QwpEgressRowWindowUnsupportedError` before anything is sent, and so does a

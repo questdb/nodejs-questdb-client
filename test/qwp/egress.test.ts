@@ -878,6 +878,26 @@ class FakeConnection implements QwpBinaryConnection {
   }
 }
 
+/** The version byte of the QWP header, after the four-byte magic. */
+const FRAME_VERSION_OFFSET = 4;
+
+/**
+ * A connection to a server that negotiated QWP `version`: every frame it
+ * receives carries that version, SERVER_INFO included, as every frame of
+ * such a server does.
+ */
+class VersionedFakeConnection extends FakeConnection {
+  constructor(private readonly version: number) {
+    super();
+  }
+
+  override receive(payload: Uint8Array): void {
+    const frame = payload.slice();
+    frame[FRAME_VERSION_OFFSET] = this.version;
+    super.receive(frame);
+  }
+}
+
 const sentKinds = (connection: FakeConnection): number[] =>
   connection.sent.map((payload) => payload[0]);
 
@@ -4560,10 +4580,15 @@ describe("QwpEgressSession query details", () => {
     omitBinaryValues: true,
   };
 
+  /**
+   * A session with a server that advertises `capabilities` and negotiated
+   * `version`, by default 3, as QuestDB does with this client.
+   */
   async function openSession(
     capabilities: number = DETAILS,
+    version: number = QWP_EGRESS_MAX_VERSION,
   ): Promise<{ connection: FakeConnection; session: QwpEgressSession }> {
-    const connection = new FakeConnection();
+    const connection = new VersionedFakeConnection(version);
     const session = createQwpEgressSession(connection);
     connection.receive(serverInfo(capabilities));
     await session.ready;
@@ -4647,6 +4672,76 @@ describe("QwpEgressSession query details", () => {
       ),
     ).toEqual([QWP_QUERY_FLAG_RESET_DICTIONARY]);
     expect(await capture(0, { ...ALL_DETAILS, skipRows: 0 })).toEqual([]);
+  });
+
+  it("asks for the designated timestamp and BINARY omission only on version 3", async () => {
+    // A server that advertises QUERY_DETAILS at version 1 predates both
+    // options: it would ignore them, and end a result without the trailer the
+    // client then reads. Such a server gets the other details.
+    const capture = async (
+      options: QwpEgressQueryOptions,
+    ): Promise<number[]> => {
+      const { connection, session } = await openSession(DETAILS, QWP_VERSION);
+      const query = await session.query("select 1", options);
+      await session.close();
+      await query.completion.catch(() => undefined);
+      return requestTail(connection.sent[0], query.requestId, "select 1");
+    };
+    expect(await capture(ALL_DETAILS)).toEqual([
+      QWP_QUERY_FLAG_ERROR_POSITION |
+        QWP_QUERY_FLAG_STATS |
+        QWP_QUERY_FLAG_COUNT_ROWS,
+    ]);
+    expect(await capture({ designatedTimestamp: true })).toEqual([]);
+    expect(await capture({ omitBinaryValues: true })).toEqual([]);
+    expect(await capture({ ...ALL_DETAILS, maxRows: 5 })).toEqual([
+      QWP_QUERY_FLAG_ERROR_POSITION |
+        QWP_QUERY_FLAG_STATS |
+        QWP_QUERY_FLAG_COUNT_ROWS |
+        QWP_QUERY_FLAG_MAX_ROWS,
+      5,
+    ]);
+
+    // The query ends with the details it asked for, and the BINARY values
+    // arrive in full.
+    const { connection, session } = await openSession(DETAILS, QWP_VERSION);
+    const designated = await session.query("select * from x", {
+      designatedTimestamp: true,
+      countRows: true,
+    });
+    connection.receive(firstResultBatch(designated.requestId));
+    connection.receive(
+      resultEnd(designated.requestId, 3n, 0n, (writer) =>
+        writeQwpVarint(writer, 3),
+      ),
+    );
+    for await (const batch of designated) expect(batch.rowCount).toBe(3);
+    const completion = await designated.completion;
+    expect(completion).toMatchObject({
+      kind: "result-end",
+      totalRows: 3n,
+      rowCount: 3n,
+      version: QWP_VERSION,
+    });
+    expect(completion).not.toHaveProperty("designatedTimestamp");
+    await session.close();
+
+    const binarySession = await openSession(DETAILS, QWP_VERSION);
+    const binary = await binarySession.session.query("select b from x", {
+      omitBinaryValues: true,
+    });
+    binarySession.connection.receive(
+      binaryResultBatch(binary.requestId, [Uint8Array.of(1, 2, 3), null]),
+    );
+    binarySession.connection.receive(resultEnd(binary.requestId, 2n));
+    const values: unknown[] = [];
+    for await (const batch of binary) {
+      for (let row = 0; row < batch.rowCount; row++) {
+        values.push(batch.get(row, 0));
+      }
+    }
+    expect(values).toEqual([Uint8Array.of(1, 2, 3), null]);
+    await binarySession.session.close();
   });
 
   it("leaves the per-query timeout bits of released clients free", () => {

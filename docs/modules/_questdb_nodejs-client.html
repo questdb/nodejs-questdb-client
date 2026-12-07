@@ -131,7 +131,8 @@ report where an error points in the SQL string, the query's timings, the size
 of the whole result and its designated timestamp column; <code>skipRows</code> and
 <code>maxRows</code> read it one page at a time; and <code>omitBinaryValues</code> leaves the bytes
 of BINARY values out, as <code>/exec</code> does. They need a server
-that advertises the <code>QUERY_DETAILS</code> capability; see the
+that advertises the <code>QUERY_DETAILS</code> capability, and <code>designatedTimestamp</code>
+and <code>omitBinaryValues</code> a QWP version 3 connection too; see the
 <a href="https://github.com/questdb/nodejs-questdb-client/blob/main/QWP.md#error-positions-statistics-row-counts-and-paging">QWP guide</a>.</p>
 <h2 id="persistent-store-and-forward" class="tsd-anchor-link">Persistent store-and-forward<a href="#persistent-store-and-forward" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h2><p>Node.js can journal QWP frames to disk before sending them. The producer can
 continue accepting rows during a QuestDB outage and replay them in order after
