@@ -81,6 +81,20 @@ async function run() {
 run().then(console.log).catch(console.error);
 ```
 
+### Debug logging
+
+The default logger writes `info`, `warn`, and `error` messages to the console.
+To see `debug` messages too, pass a `log` callback as the second argument to
+`Sender.fromConfig`. The client passes the level and the message to the callback:
+
+```typescript
+import { Sender } from "@questdb/nodejs-client";
+
+const sender = await Sender.fromConfig("http::addr=127.0.0.1:9000", {
+  log: (level, message) => console[level](message),
+});
+```
+
 ### Null and undefined values
 
 Passing `null` or `undefined` as a column or symbol value omits that column from
