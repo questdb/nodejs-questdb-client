@@ -1,4 +1,4 @@
-import { decodeUtf8, QwpByteReader } from "./bytes";
+import { QwpByteReader } from "./bytes";
 import {
   QWP_COLUMN_TYPE,
   QWP_ENCODING_GORILLA,
@@ -32,6 +32,18 @@ const MAX_ROWS_PER_BATCH = 1_048_576;
 // The first QWP version whose column descriptors carry type details: the
 // precision of a DECIMAL column, the dimensions of an array column.
 const TYPE_DETAILS_VERSION = 3;
+// QuestDB stores a VARCHAR as the bytes it was sent, without checking that they
+// are UTF-8: what an ILP sender or a CSV import wrote in Latin-1 keeps its
+// Latin-1 bytes, which the server returns unchanged. Such a value is data, not a
+// malformed frame, so column values decode as a browser decodes the same bytes
+// in `/exec`'s answer: each malformed sequence becomes U+FFFD. The strings the
+// server encodes itself -- names, symbols, messages -- stay strict.
+const UTF8_VALUE_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
+
+/** A VARCHAR or STRING value, with U+FFFD for each malformed UTF-8 sequence. */
+function decodeUtf8Value(value: Uint8Array): string {
+  return UTF8_VALUE_DECODER.decode(value);
+}
 
 export interface QwpDecimalValue {
   unscaled: bigint;
@@ -479,7 +491,11 @@ export class QwpResultColumnView {
     return dense < 0 ? 0n : layout.valuesView!.getBigInt64(dense * 8, true);
   }
 
-  /** Zero-copy UTF-8 bytes for a STRING or VARCHAR value. */
+  /**
+   * Zero-copy bytes of a STRING or VARCHAR value, as QuestDB stored them. A
+   * VARCHAR holds whatever bytes it was written with, which need not be valid
+   * UTF-8.
+   */
   getUtf8View(rowIndex: number): Uint8Array | null {
     const { layout, dense } = this.valuePosition(
       rowIndex,
@@ -489,6 +505,11 @@ export class QwpResultColumnView {
     return dense < 0 ? null : variableWidthValue(layout, dense);
   }
 
+  /**
+   * A SYMBOL, STRING or VARCHAR value. Each malformed UTF-8 sequence of a
+   * STRING or VARCHAR value becomes U+FFFD, as it does where a browser decodes
+   * the value from `/exec`; `getUtf8View()` returns the bytes as stored.
+   */
   getString(rowIndex: number): string | null {
     const layout = this.checkedLayout(rowIndex);
     if (layout.schema.type === QWP_COLUMN_TYPE.SYMBOL) {
@@ -496,7 +517,9 @@ export class QwpResultColumnView {
     }
     this.requireType(layout, QWP_COLUMN_TYPE.VARCHAR, QWP_COLUMN_TYPE.STRING);
     if (layout.isNull(rowIndex)) return null;
-    return decodeUtf8(variableWidthValue(layout, layout.denseIndex(rowIndex)));
+    return decodeUtf8Value(
+      variableWidthValue(layout, layout.denseIndex(rowIndex)),
+    );
   }
 
   /** Zero-copy BINARY bytes. */
@@ -678,7 +701,7 @@ export class QwpResultColumnView {
         return view!.getBigInt64(dense * 8, true);
       case QWP_COLUMN_TYPE.VARCHAR:
       case QWP_COLUMN_TYPE.STRING:
-        return decodeUtf8(variableWidthValue(layout, dense));
+        return decodeUtf8Value(variableWidthValue(layout, dense));
       case QWP_COLUMN_TYPE.BINARY:
         return variableWidthValue(layout, dense);
       case QWP_COLUMN_TYPE.SYMBOL:
@@ -1349,7 +1372,7 @@ function readStringValues(
   const values = new Array<string | Uint8Array>(count);
   for (let index = 0; index < count; index++) {
     const value = bytes.subarray(offsets[index], offsets[index + 1]);
-    values[index] = binary ? value.slice() : decodeUtf8(value);
+    values[index] = binary ? value.slice() : decodeUtf8Value(value);
   }
   return values;
 }

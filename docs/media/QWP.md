@@ -1482,6 +1482,15 @@ try {
 }
 ```
 
+VARCHAR and STRING values arrive as strings. QuestDB stores a VARCHAR as the
+bytes it was sent, without checking that they are UTF-8, so a value that an ILP
+sender or a CSV import wrote in another encoding, such as Latin-1, comes back
+with those bytes. The client decodes each malformed sequence as U+FFFD, as a
+browser does with the same value from `/exec`, instead of failing the query; a
+column view's `getUtf8View()` returns the bytes as stored. Table and column
+names, symbols and error messages, which the server encodes itself, must be valid
+UTF-8: a malformed one is a `QwpProtocolError`.
+
 ### Bounded reusable result views
 
 `query()` keeps its convenient materialized batches. For hot paths, `queryViews()`

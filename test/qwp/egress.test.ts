@@ -198,6 +198,24 @@ function binaryResultBatch(
   requestId: bigint,
   values: readonly (Uint8Array | null)[],
 ): Uint8Array {
+  return variableWidthResultBatch(
+    requestId,
+    "b",
+    QWP_COLUMN_TYPE.BINARY,
+    values,
+  );
+}
+
+/**
+ * A first RESULT_BATCH of one VARCHAR, STRING or BINARY column `name`, holding
+ * the bytes of each value as given, where a null value is NULL.
+ */
+function variableWidthResultBatch(
+  requestId: bigint,
+  name: string,
+  type: QwpColumnType,
+  values: readonly (Uint8Array | null)[],
+): Uint8Array {
   const payload = new QwpByteWriter();
   payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(requestId);
   writeQwpVarint(payload, 0); // batch sequence
@@ -206,8 +224,8 @@ function binaryResultBatch(
   writeQwpVarint(payload, 0); // table name
   writeQwpVarint(payload, values.length); // rows
   writeQwpVarint(payload, 1); // columns
-  writeString(payload, "b");
-  payload.writeUint8(QWP_COLUMN_TYPE.BINARY);
+  writeString(payload, name);
+  payload.writeUint8(type);
   const nulls = new Uint8Array((values.length + 7) >> 3);
   values.forEach((value, row) => {
     if (value === null) nulls[row >> 3] |= 1 << (row & 7);
@@ -1668,6 +1686,67 @@ describe("QWP result batch decoder", () => {
     }
   });
 
+  // QuestDB stores a VARCHAR as the bytes it was sent, without checking that
+  // they are UTF-8: what an ILP sender or a CSV import wrote in Latin-1 keeps
+  // its Latin-1 bytes, and both `/exec` and QWP return them unchanged. A
+  // browser shows each malformed sequence of `/exec`'s answer as U+FFFD, and
+  // so does every accessor here, instead of failing the result.
+  it("decodes VARCHAR and STRING values that are not valid UTF-8 with U+FFFD", () => {
+    const latin1 = Uint8Array.of(0x63, 0x61, 0x66, 0xe9); // "café" in Latin-1
+    const stray = Uint8Array.of(0x6f, 0x6b, 0xff, 0xfe, 0x62, 0x61, 0x64);
+    const expected = ["caf\uFFFD", null, "ok\uFFFD\uFFFDbad"];
+    for (const type of [QWP_COLUMN_TYPE.VARCHAR, QWP_COLUMN_TYPE.STRING]) {
+      const message = decodeQwpEgressMessage(
+        variableWidthResultBatch(0n, "v", type, [latin1, null, stray]),
+      );
+      if (message.kind !== "result-batch")
+        throw new Error("unexpected message");
+
+      const batch = new QwpResultBatchDecoder().decode(message);
+      expect(batch.columns[0].values).toEqual(expected);
+
+      const view = new QwpResultBatchDecoder().decodeView(message);
+      const column = view.column(0);
+      const rows = [0, 1, 2];
+      expect(rows.map((row) => column.getString(row))).toEqual(expected);
+      expect(rows.map((row) => column.get(row))).toEqual(expected);
+      expect(rows.map((row) => view.row(row).getString(0))).toEqual(expected);
+      // The bytes as stored stay available.
+      expect(column.getUtf8View(0)).toEqual(latin1);
+      expect(view.materialize().columns[0].values).toEqual(expected);
+      view.release();
+    }
+  });
+
+  it("rejects a column name that is not valid UTF-8", () => {
+    // The server encodes names, symbols and messages itself, so a malformed
+    // one is a corrupt frame, unlike a VARCHAR value.
+    const payload = new QwpByteWriter();
+    payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(0n);
+    writeQwpVarint(payload, 0); // batch sequence
+    writeQwpVarint(payload, 0); // empty dictionary delta start
+    writeQwpVarint(payload, 0); // empty dictionary delta count
+    writeQwpVarint(payload, 0); // table name
+    writeQwpVarint(payload, 0); // rows
+    writeQwpVarint(payload, 1); // columns
+    writeQwpVarint(payload, 1);
+    payload.writeUint8(0xe9); // column name: a lone Latin-1 "é"
+    payload.writeUint8(QWP_COLUMN_TYPE.INT);
+    payload.writeUint8(0); // null flag, still present for a zero-row column
+
+    const message = decodeQwpEgressMessage(
+      encodeQwpFrame(
+        payload.toUint8Array(),
+        QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+        1,
+      ),
+    );
+    if (message.kind !== "result-batch") throw new Error("unexpected message");
+    const decode = () => new QwpResultBatchDecoder().decode(message);
+    expect(decode).toThrow(QwpProtocolError);
+    expect(decode).toThrow("invalid UTF-8 payload");
+  });
+
   it("exposes bounded zero-copy column views without value arrays", () => {
     const message = decodeQwpEgressMessage(firstResultBatch());
     if (message.kind !== "result-batch") throw new Error("unexpected message");
@@ -2593,6 +2672,38 @@ describe("QwpEgressSession", () => {
       kind: "result-end",
       totalRows: 3n,
     });
+    await session.close();
+  });
+
+  it("streams a VARCHAR value that is not valid UTF-8 and keeps the connection", async () => {
+    // QuestDB returns the bytes a Latin-1 source stored, as `/exec` does. They
+    // decode with U+FFFD, rather than failing the query as a protocol error
+    // and closing the connection under every other query of the session.
+    const connection = new FakeConnection();
+    const session = createQwpEgressSession(connection);
+    connection.receive(serverInfo());
+    await session.ready;
+
+    const query = await session.query("select v from t");
+    connection.receive(
+      variableWidthResultBatch(query.requestId, "v", QWP_COLUMN_TYPE.VARCHAR, [
+        Uint8Array.of(0x63, 0x61, 0x66, 0xe9), // "café" in Latin-1
+      ]),
+    );
+    connection.receive(resultEnd(query.requestId, 1n));
+    const values: QwpResultValue[] = [];
+    for await (const batch of query) values.push(...batch.columns[0].values);
+    expect(values).toEqual(["caf\uFFFD"]);
+    await expect(query.completion).resolves.toMatchObject({
+      kind: "result-end",
+    });
+
+    const next = await session.query("select 1");
+    connection.receive(resultEnd(next.requestId, 0n, 0n));
+    await expect(next.completion).resolves.toMatchObject({
+      kind: "result-end",
+    });
+    expect(connection.closeCalls).toEqual([]);
     await session.close();
   });
 
