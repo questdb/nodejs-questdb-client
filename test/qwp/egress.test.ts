@@ -1996,6 +1996,105 @@ describe("QWP result batch decoder", () => {
     expect(row[18]).toBe(-1);
   });
 
+  // A column of `values`, each stored as `width` little-endian bytes after
+  // the column's no-NULL flag and `details`: a DECIMAL's scale, a GEOHASH's
+  // precision.
+  function storedValues(
+    type: QwpColumnType,
+    details: (payload: QwpByteWriter) => void,
+    width: number,
+    values: readonly bigint[],
+  ) {
+    const payload = resultBatchHeader(values.length, [["c", type]]);
+    payload.writeUint8(0);
+    details(payload);
+    for (const value of values) {
+      const stored = BigInt.asUintN(width * 8, value);
+      for (let byte = 0; byte < width; byte++) {
+        payload.writeUint8(Number((stored >> BigInt(byte * 8)) & 0xffn));
+      }
+    }
+    const message = decodeQwpEgressMessage(
+      encodeQwpFrame(payload.toUint8Array(), 0, 1),
+    );
+    if (message.kind !== "result-batch") throw new Error("unexpected message");
+    return message;
+  }
+
+  it.each([
+    ["DECIMAL64", QWP_COLUMN_TYPE.DECIMAL64, 8],
+    ["DECIMAL128", QWP_COLUMN_TYPE.DECIMAL128, 16],
+    ["DECIMAL256", QWP_COLUMN_TYPE.DECIMAL256, 32],
+  ] as const)(
+    "decodes %s values as signed %i-byte integers",
+    (_, type, width) => {
+      // Given: both ends of the range, small values of either sign, and values
+      // whose lower words have their top bit set
+      const bits = BigInt(width * 8);
+      const values = [
+        0n,
+        1n,
+        -1n,
+        123456789n,
+        -123456789n,
+        (1n << 63n) + 5n,
+        -(1n << 63n) - 5n,
+        (1n << (bits - 1n)) - 1n,
+        -(1n << (bits - 1n)),
+      ].map((value) => BigInt.asIntN(width * 8, value));
+      const message = storedValues(
+        type,
+        (payload) => payload.writeUint8(2),
+        width,
+        values,
+      );
+
+      // When
+      const decoded = new QwpResultBatchDecoder().decode(message).columns[0];
+      const view = new QwpResultBatchDecoder().decodeView(message);
+      const column = view.column(0);
+      const rows = values.map((_, row) => row);
+
+      // Then
+      const expected = values.map((unscaled) => ({ unscaled, scale: 2 }));
+      expect(decoded.values).toEqual(expected);
+      expect(rows.map((row) => column.get(row))).toEqual(expected);
+      expect(rows.map((row) => column.getDecimalUnscaled(row))).toEqual(values);
+      view.release();
+    },
+  );
+
+  it.each([1, 5, 8, 13, 20, 32, 37, 40, 47, 48, 49, 55, 56, 57, 60])(
+    "decodes GEOHASH values of %i bits without their padding",
+    (precisionBits) => {
+      // Given: values with every padding bit above the precision set, as
+      // QuestDB's storage may leave them
+      const width = Math.ceil(precisionBits / 8);
+      const mask = (1n << BigInt(precisionBits)) - 1n;
+      const padding = BigInt.asUintN(width * 8, ~mask);
+      const expected = [0n, 1n, mask, 0x5a5a5a5a5a5a5a5an & mask];
+      const message = storedValues(
+        QWP_COLUMN_TYPE.GEOHASH,
+        (payload) => writeQwpVarint(payload, precisionBits),
+        width,
+        expected.map((value) => value | padding),
+      );
+
+      // When
+      const decoded = new QwpResultBatchDecoder().decode(message).columns[0];
+      const view = new QwpResultBatchDecoder().decodeView(message);
+      const column = view.column(0);
+      const rows = expected.map((_, row) => row);
+
+      // Then
+      const values = expected.map((bits) => ({ bits, precisionBits }));
+      expect(decoded.values).toEqual(values);
+      expect(rows.map((row) => column.get(row))).toEqual(values);
+      expect(rows.map((row) => column.getGeohashBits(row))).toEqual(expected);
+      view.release();
+    },
+  );
+
   it("decompresses a Zstd RESULT_BATCH body", () => {
     const message = decodeQwpEgressMessage(compressedIntResultBatch(7n));
     if (message.kind !== "result-batch") throw new Error("unexpected message");

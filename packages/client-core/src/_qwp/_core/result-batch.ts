@@ -605,7 +605,7 @@ export class QwpResultColumnView {
     );
     if (dense < 0) return 0n;
     const width = fixedTypeWidth(layout.schema.type);
-    return signedLittleEndianValue(layout.values!, dense * width, width);
+    return signedLittleEndianValue(layout.valuesView!, dense * width, width);
   }
 
   getGeohashBits(rowIndex: number): bigint {
@@ -726,7 +726,7 @@ export class QwpResultColumnView {
         const width = fixedTypeWidth(layout.schema.type);
         return {
           unscaled: signedLittleEndianValue(
-            layout.values!,
+            layout.valuesView!,
             dense * width,
             width,
           ),
@@ -1237,37 +1237,56 @@ function readDecimalScale(reader: QwpByteReader, type: QwpColumnType): number {
   return scale;
 }
 
-function unsignedLittleEndianValue(
-  bytes: Uint8Array,
-  offset = 0,
-  length = bytes.length - offset,
-): bigint {
-  let value = 0n;
-  for (let index = 0; index < length; index++) {
-    value |= BigInt(bytes[offset + index]) << BigInt(index * 8);
-  }
-  return value;
-}
-
+/**
+ * The low `precisionBits` of the dense-indexed GEOHASH value, stored as the
+ * `ceil(precisionBits / 8)` little-endian bytes whose padding above the
+ * precision QuestDB's storage may leave set. Number arithmetic is exact below
+ * 2^53, so a value takes a single BigInt conversion up to 48 bits, and four
+ * BigInt operations above, instead of three per byte.
+ */
 function geohashLittleEndianValue(
   bytes: Uint8Array,
   denseIndex: number,
   precisionBits: number,
 ): bigint {
   const width = Math.ceil(precisionBits / 8);
-  const bits = unsignedLittleEndianValue(bytes, denseIndex * width, width);
-  return bits & ((1n << BigInt(precisionBits)) - 1n);
+  const offset = denseIndex * width;
+  if (width <= 6) {
+    let value = 0;
+    for (let index = offset + width - 1; index >= offset; index--) {
+      value = value * 256 + bytes[index];
+    }
+    return BigInt(value % 2 ** precisionBits);
+  }
+  // 49 to 60 bits: the low four bytes, and the three or four above them.
+  let high = 0;
+  for (let index = offset + width - 1; index >= offset + 4; index--) {
+    high = high * 256 + bytes[index];
+  }
+  const low =
+    bytes[offset] +
+    bytes[offset + 1] * 0x100 +
+    bytes[offset + 2] * 0x10000 +
+    bytes[offset + 3] * 0x1000000;
+  return (BigInt(high % 2 ** (precisionBits - 32)) << 32n) | BigInt(low);
 }
 
+/**
+ * The signed little-endian integer of a DECIMAL64, DECIMAL128 or DECIMAL256
+ * value, `width` 8, 16 or 32 bytes at `offset`: one 64-bit read per word
+ * instead of three BigInt operations per byte. The most significant word
+ * carries the sign.
+ */
 function signedLittleEndianValue(
-  bytes: Uint8Array,
-  offset = 0,
-  length = bytes.length - offset,
+  view: DataView,
+  offset: number,
+  width: number,
 ): bigint {
-  const value = unsignedLittleEndianValue(bytes, offset, length);
-  const bits = BigInt(length * 8);
-  const sign = 1n << (bits - 1n);
-  return (value & sign) === 0n ? value : value - (1n << bits);
+  let value = view.getBigInt64(offset + width - 8, true);
+  for (let word = offset + width - 16; word >= offset; word -= 8) {
+    value = (value << 64n) | view.getBigUint64(word, true);
+  }
+  return value;
 }
 
 interface NullLayout {
@@ -1330,21 +1349,6 @@ function expandNulls(
     values[row] = nulls[row] ? null : dense[denseIndex++];
   }
   return values;
-}
-
-function readSignedLittleEndian(
-  reader: QwpByteReader,
-  byteCount: number,
-  label: string,
-): bigint {
-  const bytes = reader.readBytes(byteCount, label);
-  let value = 0n;
-  for (let index = 0; index < byteCount; index++) {
-    value |= BigInt(bytes[index]) << BigInt(index * 8);
-  }
-  const bits = BigInt(byteCount * 8);
-  const sign = 1n << (bits - 1n);
-  return (value & sign) === 0n ? value : value - (1n << bits);
 }
 
 function readStringValues(
@@ -2319,14 +2323,10 @@ export class QwpResultBatchDecoder {
       case QWP_COLUMN_TYPE.DECIMAL128:
       case QWP_COLUMN_TYPE.DECIMAL256: {
         scale = readDecimalScale(reader, schema.type);
-        const bytes =
-          schema.type === QWP_COLUMN_TYPE.DECIMAL64
-            ? 8
-            : schema.type === QWP_COLUMN_TYPE.DECIMAL128
-              ? 16
-              : 32;
-        dense = fillArray(count, () => ({
-          unscaled: readSignedLittleEndian(reader, bytes, "decimal value"),
+        const width = fixedTypeWidth(schema.type);
+        const view = fixedWidthView(reader, count * width, "decimal values");
+        dense = fillArray(count, (index) => ({
+          unscaled: signedLittleEndianValue(view, index * width, width),
           scale: scale!,
         }));
         break;
@@ -2338,14 +2338,14 @@ export class QwpResultBatchDecoder {
             `geohash precision out of range: ${precisionBits}`,
           );
         }
-        const byteCount = Math.ceil(precisionBits / 8);
-        dense = fillArray(count, () => {
-          const bytes = reader.readBytes(byteCount, "geohash value");
-          return {
-            bits: geohashLittleEndianValue(bytes, 0, precisionBits!),
-            precisionBits: precisionBits!,
-          };
-        });
+        const bytes = reader.readBytes(
+          count * Math.ceil(precisionBits / 8),
+          "geohash values",
+        );
+        dense = fillArray(count, (index) => ({
+          bits: geohashLittleEndianValue(bytes, index, precisionBits!),
+          precisionBits: precisionBits!,
+        }));
         break;
       }
       case QWP_COLUMN_TYPE.DOUBLE_ARRAY:
