@@ -1,4 +1,4 @@
-import { decodeUtf8, QwpByteReader } from "./bytes";
+import { QwpByteReader } from "./bytes";
 import {
   QWP_COLUMN_TYPE,
   QWP_ENCODING_GORILLA,
@@ -6,12 +6,15 @@ import {
   QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
   QWP_FLAG_GORILLA,
   QWP_FLAG_ZSTD,
+  QWP_INTERVAL_UNIT,
   QWP_MAX_ARRAY_DIMENSION_LENGTH,
+  QWP_MAX_ARRAY_DIMENSIONS,
   QWP_MAX_CELLS_PER_BATCH,
   QWP_MAX_COLUMNS_PER_TABLE,
   QWP_MAX_IDENTIFIER_BYTES,
   QWP_RESET_MASK_DICTIONARY,
   QwpColumnType,
+  QwpIntervalUnit,
 } from "./constants";
 import { QwpResultBatchMessage } from "./egress";
 import { QwpProtocolError } from "./errors";
@@ -26,6 +29,21 @@ const MAX_ARRAY_ELEMENTS = 268_435_327;
 // Matches QuestDB's connection-scoped symbol dictionary limit.
 const MAX_CONNECTION_SYMBOLS = 2_000_000;
 const MAX_ROWS_PER_BATCH = 1_048_576;
+// The first QWP version whose column descriptors carry type details: the
+// precision of a DECIMAL column, the dimensions of an array column.
+const TYPE_DETAILS_VERSION = 3;
+// QuestDB stores a VARCHAR as the bytes it was sent, without checking that they
+// are UTF-8: what an ILP sender or a CSV import wrote in Latin-1 keeps its
+// Latin-1 bytes, which the server returns unchanged. Such a value is data, not a
+// malformed frame, so column values decode as a browser decodes the same bytes
+// in `/exec`'s answer: each malformed sequence becomes U+FFFD. The strings the
+// server encodes itself -- names, symbols, messages -- stay strict.
+const UTF8_VALUE_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
+
+/** A VARCHAR or STRING value, with U+FFFD for each malformed UTF-8 sequence. */
+function decodeUtf8Value(value: Uint8Array): string {
+  return UTF8_VALUE_DECODER.decode(value);
+}
 
 export interface QwpDecimalValue {
   unscaled: bigint;
@@ -52,6 +70,19 @@ export interface QwpResultArrayValue {
   values: readonly number[] | readonly bigint[];
 }
 
+/** An INTERVAL value, from a QWP version 3 connection. */
+export interface QwpIntervalValue {
+  /** Lower bound, inclusive; -2^63 is a NULL bound. */
+  lo: bigint;
+  /**
+   * Upper bound: inclusive for TIMESTAMP and TIMESTAMP_NS bounds, exclusive for
+   * a RAW `lo:hi` range; -2^63 is a NULL bound.
+   */
+  hi: bigint;
+  /** The unit of both bounds, the same for every value of the column. */
+  unit: QwpIntervalUnit;
+}
+
 export type QwpResultValue =
   | boolean
   | number
@@ -63,17 +94,33 @@ export type QwpResultValue =
   | QwpLong256Value
   | QwpGeohashValue
   | QwpResultArrayValue
+  | QwpIntervalValue
   | null;
 
 export interface QwpResultColumnSchema {
   name: string;
   type: QwpColumnType;
+  /**
+   * DECIMAL64/128/256 columns on a QWP version 3 connection: the precision the
+   * column's type declares, the `p` of `DECIMAL(p, s)`. Undefined on a version
+   * 1 connection, whose schema does not carry it.
+   */
+  precision?: number;
+  /**
+   * DOUBLE_ARRAY and LONG_ARRAY columns on a QWP version 3 connection: the
+   * number of dimensions the column's type declares, the same for every row,
+   * NULL rows and empty arrays included, or 0 when the type leaves them open.
+   * Undefined on a version 1 connection, whose schema does not carry it.
+   */
+  dimensionality?: number;
 }
 
 export interface QwpResultColumn extends QwpResultColumnSchema {
   values: readonly QwpResultValue[];
   scale?: number;
   precisionBits?: number;
+  /** The unit of an INTERVAL column's bounds. */
+  intervalUnit?: QwpIntervalUnit;
 }
 
 export class QwpResultBatch {
@@ -132,8 +179,14 @@ class QwpResultColumnViewLayout {
   arrayLengths?: Int32Array;
   scale?: number;
   precisionBits?: number;
+  intervalUnit?: QwpIntervalUnit;
   /** Decoded Gorilla timestamps, as low/high int32 word pairs. */
   timestampWords?: Int32Array;
+  /**
+   * A bitmap with every bit set, which the null bitmap of a NULL column, whose
+   * every row is NULL and which carries no bitmap on the wire, views.
+   */
+  allNullBitmap?: Uint8Array;
   readonly localSymbols: string[] = [];
 
   reset(schema: QwpResultColumnSchema, rowCount: number): void {
@@ -147,6 +200,7 @@ class QwpResultColumnViewLayout {
     this.symbolDictionary = undefined;
     this.scale = undefined;
     this.precisionBits = undefined;
+    this.intervalUnit = undefined;
     this.localSymbols.length = 0;
   }
 
@@ -188,6 +242,19 @@ class QwpResultColumnViewLayout {
   ensureArrayLengths(size: number): Int32Array {
     this.arrayLengths = ensureInt32Capacity(this.arrayLengths, size);
     return this.arrayLengths;
+  }
+
+  /** Marks every row NULL, for a NULL column. */
+  setAllNull(): void {
+    const bytes = Math.ceil(this.rowCount / 8);
+    if (!this.allNullBitmap || this.allNullBitmap.length < bytes) {
+      let capacity = Math.max(16, this.allNullBitmap?.length ?? 0);
+      while (capacity < bytes) capacity *= 2;
+      this.allNullBitmap = new Uint8Array(capacity).fill(0xff);
+    }
+    this.nullBitmap = this.allNullBitmap.subarray(0, bytes);
+    this.ensureNonNullIndexes(this.rowCount).fill(-1, 0, this.rowCount);
+    this.nonNullCount = 0;
   }
 
   isNull(row: number): boolean {
@@ -244,11 +311,32 @@ export class QwpResultColumnView {
     return this.layout().scale;
   }
 
+  /** The declared precision of a DECIMAL column, see {@link QwpResultColumnSchema.precision}. */
+  get precision(): number | undefined {
+    return this.layout().schema.precision;
+  }
+
+  /**
+   * The declared dimensions of an array column, see
+   * {@link QwpResultColumnSchema.dimensionality}.
+   */
+  get dimensionality(): number | undefined {
+    return this.layout().schema.dimensionality;
+  }
+
   get precisionBits(): number | undefined {
     return this.layout().precisionBits;
   }
 
-  /** Fixed-width stride, zero for bit-packed BOOLEAN, or -1 when variable. */
+  /** The unit of an INTERVAL column's bounds; undefined for other types. */
+  get intervalUnit(): QwpIntervalUnit | undefined {
+    return this.layout().intervalUnit;
+  }
+
+  /**
+   * Fixed-width stride, zero for bit-packed BOOLEAN, or -1 when variable, and
+   * for a NULL column, which carries no values.
+   */
   get bytesPerValue(): number {
     const layout = this.layout();
     switch (layout.schema.type) {
@@ -272,6 +360,7 @@ export class QwpResultColumnView {
         return 8;
       case QWP_COLUMN_TYPE.UUID:
       case QWP_COLUMN_TYPE.DECIMAL128:
+      case QWP_COLUMN_TYPE.INTERVAL:
         return 16;
       case QWP_COLUMN_TYPE.LONG256:
       case QWP_COLUMN_TYPE.DECIMAL256:
@@ -307,7 +396,7 @@ export class QwpResultColumnView {
     return this.layout().values;
   }
 
-  /** Concatenated VARCHAR/BINARY payload bytes, without copying. */
+  /** Concatenated STRING/VARCHAR/BINARY payload bytes, without copying. */
   stringBytes(): Uint8Array | undefined {
     return this.layout().stringBytes;
   }
@@ -402,23 +491,35 @@ export class QwpResultColumnView {
     return dense < 0 ? 0n : layout.valuesView!.getBigInt64(dense * 8, true);
   }
 
-  /** Zero-copy UTF-8 bytes for a VARCHAR value. */
+  /**
+   * Zero-copy bytes of a STRING or VARCHAR value, as QuestDB stored them. A
+   * VARCHAR holds whatever bytes it was written with, which need not be valid
+   * UTF-8.
+   */
   getUtf8View(rowIndex: number): Uint8Array | null {
     const { layout, dense } = this.valuePosition(
       rowIndex,
       QWP_COLUMN_TYPE.VARCHAR,
+      QWP_COLUMN_TYPE.STRING,
     );
     return dense < 0 ? null : variableWidthValue(layout, dense);
   }
 
+  /**
+   * A SYMBOL, STRING or VARCHAR value. Each malformed UTF-8 sequence of a
+   * STRING or VARCHAR value becomes U+FFFD, as it does where a browser decodes
+   * the value from `/exec`; `getUtf8View()` returns the bytes as stored.
+   */
   getString(rowIndex: number): string | null {
     const layout = this.checkedLayout(rowIndex);
     if (layout.schema.type === QWP_COLUMN_TYPE.SYMBOL) {
       return this.getSymbol(rowIndex);
     }
-    this.requireType(layout, QWP_COLUMN_TYPE.VARCHAR);
+    this.requireType(layout, QWP_COLUMN_TYPE.VARCHAR, QWP_COLUMN_TYPE.STRING);
     if (layout.isNull(rowIndex)) return null;
-    return decodeUtf8(variableWidthValue(layout, layout.denseIndex(rowIndex)));
+    return decodeUtf8Value(
+      variableWidthValue(layout, layout.denseIndex(rowIndex)),
+    );
   }
 
   /** Zero-copy BINARY bytes. */
@@ -504,7 +605,7 @@ export class QwpResultColumnView {
     );
     if (dense < 0) return 0n;
     const width = fixedTypeWidth(layout.schema.type);
-    return signedLittleEndianValue(layout.values!, dense * width, width);
+    return signedLittleEndianValue(layout.valuesView!, dense * width, width);
   }
 
   getGeohashBits(rowIndex: number): bigint {
@@ -518,6 +619,29 @@ export class QwpResultColumnView {
       dense,
       layout.precisionBits!,
     );
+  }
+
+  /** Lower bound of an INTERVAL value, in the column's {@link intervalUnit}. */
+  getIntervalLo(rowIndex: number): bigint {
+    const { layout, dense } = this.valuePosition(
+      rowIndex,
+      QWP_COLUMN_TYPE.INTERVAL,
+    );
+    return dense < 0 ? 0n : layout.valuesView!.getBigInt64(dense * 16, true);
+  }
+
+  /**
+   * Upper bound of an INTERVAL value, in the column's {@link intervalUnit}:
+   * inclusive for TIMESTAMP and TIMESTAMP_NS bounds, exclusive for a RAW range.
+   */
+  getIntervalHi(rowIndex: number): bigint {
+    const { layout, dense } = this.valuePosition(
+      rowIndex,
+      QWP_COLUMN_TYPE.INTERVAL,
+    );
+    return dense < 0
+      ? 0n
+      : layout.valuesView!.getBigInt64(dense * 16 + 8, true);
   }
 
   /** Zero-copy encoded ARRAY row, including dimension header. */
@@ -576,7 +700,8 @@ export class QwpResultColumnView {
       case QWP_COLUMN_TYPE.TIMESTAMP_NANOS:
         return view!.getBigInt64(dense * 8, true);
       case QWP_COLUMN_TYPE.VARCHAR:
-        return decodeUtf8(variableWidthValue(layout, dense));
+      case QWP_COLUMN_TYPE.STRING:
+        return decodeUtf8Value(variableWidthValue(layout, dense));
       case QWP_COLUMN_TYPE.BINARY:
         return variableWidthValue(layout, dense);
       case QWP_COLUMN_TYPE.SYMBOL:
@@ -601,7 +726,7 @@ export class QwpResultColumnView {
         const width = fixedTypeWidth(layout.schema.type);
         return {
           unscaled: signedLittleEndianValue(
-            layout.values!,
+            layout.valuesView!,
             dense * width,
             width,
           ),
@@ -623,6 +748,12 @@ export class QwpResultColumnView {
           new QwpByteReader(this.getArrayView(rowIndex)!),
           layout.schema.type,
         );
+      case QWP_COLUMN_TYPE.INTERVAL:
+        return {
+          lo: view!.getBigInt64(dense * 16, true),
+          hi: view!.getBigInt64(dense * 16 + 8, true),
+          unit: layout.intervalUnit!,
+        };
       default:
         throw new QwpProtocolError(
           `unsupported QWP result column type: ${String(layout.schema.type)}`,
@@ -762,7 +893,7 @@ export class QwpResultRowView {
     return this.column(columnIndex).getLong(this._rowIndex);
   }
 
-  /** Zero-copy UTF-8 bytes for a VARCHAR value. */
+  /** Zero-copy UTF-8 bytes for a STRING or VARCHAR value. */
   getUtf8View(columnIndex: number): Uint8Array | null {
     return this.column(columnIndex).getUtf8View(this._rowIndex);
   }
@@ -802,6 +933,14 @@ export class QwpResultRowView {
 
   getGeohashBits(columnIndex: number): bigint {
     return this.column(columnIndex).getGeohashBits(this._rowIndex);
+  }
+
+  getIntervalLo(columnIndex: number): bigint {
+    return this.column(columnIndex).getIntervalLo(this._rowIndex);
+  }
+
+  getIntervalHi(columnIndex: number): bigint {
+    return this.column(columnIndex).getIntervalHi(this._rowIndex);
   }
 
   /** Zero-copy encoded ARRAY row, including its dimension header. */
@@ -913,6 +1052,12 @@ export class QwpResultBatchView {
       this.columnViews.map((column) => ({
         name: column.name,
         type: column.type,
+        ...(column.precision === undefined
+          ? {}
+          : { precision: column.precision }),
+        ...(column.dimensionality === undefined
+          ? {}
+          : { dimensionality: column.dimensionality }),
         values:
           column.nonNullCount === this._rowCount &&
           INTEGER_COLUMN_TYPES.has(column.type)
@@ -931,6 +1076,9 @@ export class QwpResultBatchView {
         ...(column.precisionBits === undefined
           ? {}
           : { precisionBits: column.precisionBits }),
+        ...(column.intervalUnit === undefined
+          ? {}
+          : { intervalUnit: column.intervalUnit }),
       })),
     );
   }
@@ -1030,6 +1178,54 @@ function decimalMaxScale(type: QwpColumnType): number {
   }
 }
 
+/**
+ * Completes a column schema from the type detail a version 3 column descriptor
+ * carries after its type code: the precision of a DECIMAL column, or the
+ * dimensions of an array column, 0 when its type leaves them open. The
+ * descriptors of other types end at the type code.
+ */
+function readColumnSchema(
+  reader: QwpByteReader,
+  name: string,
+  type: QwpColumnType,
+): QwpResultColumnSchema {
+  switch (type) {
+    case QWP_COLUMN_TYPE.DECIMAL64:
+    case QWP_COLUMN_TYPE.DECIMAL128:
+    case QWP_COLUMN_TYPE.DECIMAL256: {
+      const precision = reader.readUint8("decimal precision");
+      // A width holds as many digits as it may have fractional ones.
+      const maximum = decimalMaxScale(type);
+      if (precision < 1 || precision > maximum) {
+        throw new QwpProtocolError(
+          `decimal precision out of range: ${precision} (1 to ${maximum})`,
+        );
+      }
+      return { name, type, precision };
+    }
+    case QWP_COLUMN_TYPE.DOUBLE_ARRAY:
+    case QWP_COLUMN_TYPE.LONG_ARRAY: {
+      const dimensionality = reader.readUint8("array dimensionality");
+      if (dimensionality > QWP_MAX_ARRAY_DIMENSIONS) {
+        throw new QwpProtocolError(
+          `array dimensionality out of range: ${dimensionality} (0 to ${QWP_MAX_ARRAY_DIMENSIONS})`,
+        );
+      }
+      return { name, type, dimensionality };
+    }
+    default:
+      return { name, type };
+  }
+}
+
+function readIntervalUnit(reader: QwpByteReader): QwpIntervalUnit {
+  const unit = reader.readUint8("interval unit");
+  if (unit > QWP_INTERVAL_UNIT.NANOS) {
+    throw new QwpProtocolError(`interval unit out of range: ${unit}`);
+  }
+  return unit as QwpIntervalUnit;
+}
+
 function readDecimalScale(reader: QwpByteReader, type: QwpColumnType): number {
   const scale = reader.readUint8("decimal scale");
   const maximum = decimalMaxScale(type);
@@ -1041,37 +1237,56 @@ function readDecimalScale(reader: QwpByteReader, type: QwpColumnType): number {
   return scale;
 }
 
-function unsignedLittleEndianValue(
-  bytes: Uint8Array,
-  offset = 0,
-  length = bytes.length - offset,
-): bigint {
-  let value = 0n;
-  for (let index = 0; index < length; index++) {
-    value |= BigInt(bytes[offset + index]) << BigInt(index * 8);
-  }
-  return value;
-}
-
+/**
+ * The low `precisionBits` of the dense-indexed GEOHASH value, stored as the
+ * `ceil(precisionBits / 8)` little-endian bytes whose padding above the
+ * precision QuestDB's storage may leave set. Number arithmetic is exact below
+ * 2^53, so a value takes a single BigInt conversion up to 48 bits, and four
+ * BigInt operations above, instead of three per byte.
+ */
 function geohashLittleEndianValue(
   bytes: Uint8Array,
   denseIndex: number,
   precisionBits: number,
 ): bigint {
   const width = Math.ceil(precisionBits / 8);
-  const bits = unsignedLittleEndianValue(bytes, denseIndex * width, width);
-  return bits & ((1n << BigInt(precisionBits)) - 1n);
+  const offset = denseIndex * width;
+  if (width <= 6) {
+    let value = 0;
+    for (let index = offset + width - 1; index >= offset; index--) {
+      value = value * 256 + bytes[index];
+    }
+    return BigInt(value % 2 ** precisionBits);
+  }
+  // 49 to 60 bits: the low four bytes, and the three or four above them.
+  let high = 0;
+  for (let index = offset + width - 1; index >= offset + 4; index--) {
+    high = high * 256 + bytes[index];
+  }
+  const low =
+    bytes[offset] +
+    bytes[offset + 1] * 0x100 +
+    bytes[offset + 2] * 0x10000 +
+    bytes[offset + 3] * 0x1000000;
+  return (BigInt(high % 2 ** (precisionBits - 32)) << 32n) | BigInt(low);
 }
 
+/**
+ * The signed little-endian integer of a DECIMAL64, DECIMAL128 or DECIMAL256
+ * value, `width` 8, 16 or 32 bytes at `offset`: one 64-bit read per word
+ * instead of three BigInt operations per byte. The most significant word
+ * carries the sign.
+ */
 function signedLittleEndianValue(
-  bytes: Uint8Array,
-  offset = 0,
-  length = bytes.length - offset,
+  view: DataView,
+  offset: number,
+  width: number,
 ): bigint {
-  const value = unsignedLittleEndianValue(bytes, offset, length);
-  const bits = BigInt(length * 8);
-  const sign = 1n << (bits - 1n);
-  return (value & sign) === 0n ? value : value - (1n << bits);
+  let value = view.getBigInt64(offset + width - 8, true);
+  for (let word = offset + width - 16; word >= offset; word -= 8) {
+    value = (value << 64n) | view.getBigUint64(word, true);
+  }
+  return value;
 }
 
 interface NullLayout {
@@ -1136,21 +1351,6 @@ function expandNulls(
   return values;
 }
 
-function readSignedLittleEndian(
-  reader: QwpByteReader,
-  byteCount: number,
-  label: string,
-): bigint {
-  const bytes = reader.readBytes(byteCount, label);
-  let value = 0n;
-  for (let index = 0; index < byteCount; index++) {
-    value |= BigInt(bytes[index]) << BigInt(index * 8);
-  }
-  const bits = BigInt(byteCount * 8);
-  const sign = 1n << (bits - 1n);
-  return (value & sign) === 0n ? value : value - (1n << bits);
-}
-
 function readStringValues(
   reader: QwpByteReader,
   count: number,
@@ -1176,7 +1376,7 @@ function readStringValues(
   const values = new Array<string | Uint8Array>(count);
   for (let index = 0; index < count; index++) {
     const value = bytes.subarray(offsets[index], offsets[index + 1]);
-    values[index] = binary ? value.slice() : decodeUtf8(value);
+    values[index] = binary ? value.slice() : decodeUtf8Value(value);
   }
   return values;
 }
@@ -1704,6 +1904,7 @@ export class QwpResultBatchDecoder {
     const rowCount = readCount(reader, MAX_ROWS_PER_BATCH, "result row count");
 
     if (message.batchSequence === 0n) {
+      const hasTypeDetails = message.version >= TYPE_DETAILS_VERSION;
       const columnCount = readCount(
         reader,
         QWP_MAX_COLUMNS_PER_TABLE,
@@ -1722,7 +1923,9 @@ export class QwpResultBatchDecoder {
             `unsupported QWP result column type: 0x${type.toString(16)}`,
           );
         }
-        return { name, type };
+        return hasTypeDetails
+          ? readColumnSchema(reader, name, type)
+          : { name, type };
       });
     } else if (!this.schema) {
       throw new QwpProtocolError(
@@ -1754,6 +1957,12 @@ export class QwpResultBatchDecoder {
     deltaMode: boolean,
     flags: number,
   ): void {
+    if (layout.schema.type === QWP_COLUMN_TYPE.NULL) {
+      // Every row is NULL, and the column has no data on the wire, not even
+      // the null flag.
+      layout.setAllNull();
+      return;
+    }
     this.readNullView(reader, layout);
     const count = layout.nonNullCount;
     const type = layout.schema.type;
@@ -1785,6 +1994,7 @@ export class QwpResultBatchDecoder {
         this.readTimestampView(reader, layout, flags);
         return;
       case QWP_COLUMN_TYPE.VARCHAR:
+      case QWP_COLUMN_TYPE.STRING:
       case QWP_COLUMN_TYPE.BINARY:
         this.readVariableWidthView(reader, layout);
         return;
@@ -1829,6 +2039,10 @@ export class QwpResultBatchDecoder {
       case QWP_COLUMN_TYPE.DOUBLE_ARRAY:
       case QWP_COLUMN_TYPE.LONG_ARRAY:
         this.readArrayView(reader, layout);
+        return;
+      case QWP_COLUMN_TYPE.INTERVAL:
+        layout.intervalUnit = readIntervalUnit(reader);
+        this.readFixedView(reader, layout, count, 16, "interval values");
         return;
       default:
         throw new QwpProtocolError(
@@ -2040,11 +2254,20 @@ export class QwpResultBatchDecoder {
     deltaMode: boolean,
     flags: number,
   ): QwpResultColumn {
+    if (schema.type === QWP_COLUMN_TYPE.NULL) {
+      // Every row is NULL, and the column has no data on the wire, not even
+      // the null flag.
+      return {
+        ...schema,
+        values: new Array<QwpResultValue>(rowCount).fill(null),
+      };
+    }
     const layout = readNullLayout(reader, rowCount);
     const count = layout.nonNullCount;
     let dense: QwpResultValue[];
     let scale: number | undefined;
     let precisionBits: number | undefined;
+    let intervalUnit: QwpIntervalUnit | undefined;
 
     switch (schema.type) {
       case QWP_COLUMN_TYPE.BOOLEAN: {
@@ -2071,6 +2294,7 @@ export class QwpResultBatchDecoder {
         dense = this.readTimestampValues(reader, count, flags);
         break;
       case QWP_COLUMN_TYPE.VARCHAR:
+      case QWP_COLUMN_TYPE.STRING:
         dense = readStringValues(reader, count, false);
         break;
       case QWP_COLUMN_TYPE.BINARY:
@@ -2099,14 +2323,10 @@ export class QwpResultBatchDecoder {
       case QWP_COLUMN_TYPE.DECIMAL128:
       case QWP_COLUMN_TYPE.DECIMAL256: {
         scale = readDecimalScale(reader, schema.type);
-        const bytes =
-          schema.type === QWP_COLUMN_TYPE.DECIMAL64
-            ? 8
-            : schema.type === QWP_COLUMN_TYPE.DECIMAL128
-              ? 16
-              : 32;
-        dense = fillArray(count, () => ({
-          unscaled: readSignedLittleEndian(reader, bytes, "decimal value"),
+        const width = fixedTypeWidth(schema.type);
+        const view = fixedWidthView(reader, count * width, "decimal values");
+        dense = fillArray(count, (index) => ({
+          unscaled: signedLittleEndianValue(view, index * width, width),
           scale: scale!,
         }));
         break;
@@ -2118,20 +2338,30 @@ export class QwpResultBatchDecoder {
             `geohash precision out of range: ${precisionBits}`,
           );
         }
-        const byteCount = Math.ceil(precisionBits / 8);
-        dense = fillArray(count, () => {
-          const bytes = reader.readBytes(byteCount, "geohash value");
-          return {
-            bits: geohashLittleEndianValue(bytes, 0, precisionBits!),
-            precisionBits: precisionBits!,
-          };
-        });
+        const bytes = reader.readBytes(
+          count * Math.ceil(precisionBits / 8),
+          "geohash values",
+        );
+        dense = fillArray(count, (index) => ({
+          bits: geohashLittleEndianValue(bytes, index, precisionBits!),
+          precisionBits: precisionBits!,
+        }));
         break;
       }
       case QWP_COLUMN_TYPE.DOUBLE_ARRAY:
       case QWP_COLUMN_TYPE.LONG_ARRAY:
         dense = fillArray(count, () => readArrayValue(reader, schema.type));
         break;
+      case QWP_COLUMN_TYPE.INTERVAL: {
+        const unit = (intervalUnit = readIntervalUnit(reader));
+        const view = fixedWidthView(reader, count * 16, "interval values");
+        dense = fillArray(count, (index) => ({
+          lo: view.getBigInt64(index * 16, true),
+          hi: view.getBigInt64(index * 16 + 8, true),
+          unit,
+        }));
+        break;
+      }
       default:
         throw new QwpProtocolError(
           `unsupported QWP result column type: ${String(schema.type)}`,
@@ -2143,6 +2373,7 @@ export class QwpResultBatchDecoder {
       values: expandNulls(dense, layout),
       ...(scale === undefined ? {} : { scale }),
       ...(precisionBits === undefined ? {} : { precisionBits }),
+      ...(intervalUnit === undefined ? {} : { intervalUnit }),
     };
   }
 

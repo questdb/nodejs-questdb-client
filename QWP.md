@@ -1482,6 +1482,15 @@ try {
 }
 ```
 
+VARCHAR and STRING values arrive as strings. QuestDB stores a VARCHAR as the
+bytes it was sent, without checking that they are UTF-8, so a value that an ILP
+sender or a CSV import wrote in another encoding, such as Latin-1, comes back
+with those bytes. The client decodes each malformed sequence as U+FFFD, as a
+browser does with the same value from `/exec`, instead of failing the query; a
+column view's `getUtf8View()` returns the bytes as stored. Table and column
+names, symbols and error messages, which the server encodes itself, must be valid
+UTF-8: a malformed one is a `QwpProtocolError`.
+
 ### Bounded reusable result views
 
 `query()` keeps its convenient materialized batches. For hot paths, `queryViews()`
@@ -1768,12 +1777,62 @@ const session = await connectQwpBrowserEgress({
 });
 ```
 
+### INTERVAL and NULL result columns
+
+Query results carry INTERVAL and NULL columns from QWP version 3 on. The client
+asks for version 3: Node sends `X-QWP-Max-Version`, and browsers, which cannot set
+upgrade headers, the `qwp_max_version` URL parameter. The server answers with the
+highest version both speak, which every frame it sends carries, and
+`session.handshake.qwpVersion` reports it in both runtimes. Node's `maxVersion: 1`
+asks for version 1 alone; `maxVersion` takes only the versions queries speak, 1
+and 3.
+
+- An INTERVAL column, `QWP_COLUMN_TYPE.INTERVAL`, holds `{ lo, hi, unit }` values:
+  two int64 bounds in the column's `intervalUnit`, which is
+  `QWP_INTERVAL_UNIT.MICROS` for TIMESTAMP bounds, `NANOS` for TIMESTAMP_NS bounds,
+  and `RAW` for the plain integers of the `lo:hi` range that slices arrays.
+  TIMESTAMP and TIMESTAMP_NS bounds are both inclusive, but a RAW range includes
+  `lo` and excludes `hi`: `arr[1:3]` takes the first two elements of `arr`. A bound
+  of -2^63 is NULL. Views read the bounds with `getIntervalLo()` and
+  `getIntervalHi()`.
+- A NULL column, `QWP_COLUMN_TYPE.NULL`, is the type of an untyped NULL, such as
+  `SELECT NULL`, the `NaN` literal, or a `CASE` whose every branch is NULL. Every
+  value is `null`, and the column carries no data on the wire.
+
+A server that speaks only version 1 fails a query whose result has a column of
+either type with a `QwpEgressQueryError`, as all servers did before version 3.
+
+Version 3 also reports the types of other columns as they were declared:
+
+- A STRING column, `QWP_COLUMN_TYPE.STRING`, holds `string` values, as a VARCHAR
+  column does, and views read it with the same accessors. Version 1 reports a
+  STRING column as VARCHAR.
+- A DECIMAL column's schema carries its `precision`, the `p` of `DECIMAL(p, s)`,
+  besides the `scale` its values carry. An array column's schema carries its
+  `dimensionality`, the number of dimensions its type declares, which holds even
+  when every value is NULL or the result has no rows; 0 means the type leaves the
+  dimensions open, as the arithmetic on an unset array bind variable does.
+  Materialized columns and column views expose both, which are undefined on a
+  version 1 connection.
+
+The client does not speak version 2. QuestDB 9.4.0 to 9.4.2 and QuestDB
+Enterprise 3.3.0 to 3.3.1 negotiate it on the query endpoint for an earlier wire
+format, which the client would misread. A Node query connection that asks for
+version 3, the default, therefore fails at the upgrade with a
+`QwpVersionMismatchError` that asks to upgrade the server, and the endpoint walk
+moves on to the next endpoint. Those servers do not read the `qwp_max_version`
+parameter, so a browser connection runs at version 1 there, as a Node one with
+`maxVersion: 1` does, and their version 1 sends no `SERVER_INFO` frame: such a
+connection times out waiting for it, as it always has.
+
 ### Error positions, statistics, row counts and paging
 
 Per-query options ask QuestDB for what `/exec` reports besides the rows: where an
-error points in the SQL text, how long the query took, and how many rows a result
-has while it is read one page at a time. They need a server whose `SERVER_INFO`
-advertises the `QUERY_DETAILS` capability (`QWP_EGRESS_CAPABILITY.QUERY_DETAILS`).
+error points in the SQL text, how long the query took, how many rows a result
+has while it is read one page at a time, and which of its columns is the
+designated timestamp. Another option leaves the bytes of BINARY values out, as
+`/exec` does. They need a server whose `SERVER_INFO` advertises the
+`QUERY_DETAILS` capability (`QWP_EGRESS_CAPABILITY.QUERY_DETAILS`).
 
 ```typescript
 import { QwpEgressQueryError } from "@questdb/browser-client";
@@ -1787,12 +1846,15 @@ try {
     countRows: true,
     stats: true,
     errorPosition: true,
+    designatedTimestamp: true,
   });
   for await (const batch of page) render(batch);
   const completion = await page.completion;
   if (completion.kind === "result-end") {
     // totalRows counts the rows of this page, rowCount those of the result.
     showPager(offset, completion.totalRows, completion.rowCount);
+    // A column index, or -1 when the result has no designated timestamp.
+    markTimeColumn(completion.designatedTimestamp);
   }
   showTimings(completion.stats);
 } catch (error) {
@@ -1829,6 +1891,15 @@ try {
   `totalRows` still counts the rows the stream carried. When `maxRows` ends the
   stream first, the server counts the remaining rows without sending them, which
   can take as long as reading them and runs under the server's query timeout.
+- `designatedTimestamp: true` adds `designatedTimestamp` to a result's
+  completion: the index of the column that is the result's designated
+  timestamp, in the schema of the first batch, or -1 when the result has none,
+  as `/exec` reports it in `timestamp`. Statements ignore it.
+- `omitBinaryValues: true` leaves the bytes of BINARY values out of the result,
+  as `/exec` does, which sends every BINARY value as `[]`. Each non-null BINARY
+  value then arrives as an empty `Uint8Array`, and a null as `null`; the other
+  columns are unchanged. The server neither copies nor sends the bytes.
+  Statements ignore it.
 - `skipRows` and `maxRows` bound the rows a query streams, like SQL
   `LIMIT skipRows, skipRows + maxRows` around it: the first `skipRows` rows are
   left out, and at most `maxRows` follow. `maxRows: 0` streams only the schema, in
@@ -1836,9 +1907,14 @@ try {
   2^63 - 1. A server with `QUERY_DETAILS` ignores the window and the row count
   for statements.
 
-The client drops `errorPosition`, `stats` and `countRows` on an endpoint without
-`QUERY_DETAILS`, as it drops `resetDictionary` on one without `QUERY_FLAGS`, so
-they are safe during a rolling upgrade: the reports are simply absent. A row
+The client drops `errorPosition`, `stats`, `countRows`, `designatedTimestamp`
+and `omitBinaryValues` on an endpoint without `QUERY_DETAILS`, as it drops
+`resetDictionary` on one without `QUERY_FLAGS`, so they are safe during a
+rolling upgrade: the reports are simply absent, and BINARY values arrive in
+full. `designatedTimestamp` and `omitBinaryValues` came with QWP version 3,
+after servers with `QUERY_DETAILS` had shipped, so the client also drops them
+on a connection that negotiated version 1: such a server would ignore them.
+A row
 window cannot be dropped that way, because such a server would stream the whole
 result. A query with a positive `skipRows` or any `maxRows` therefore rejects with
 `QwpEgressRowWindowUnsupportedError` before anything is sent, and so does a
@@ -1856,12 +1932,22 @@ between a row window and SQL `LIMIT` in advance.
 
 The low-level `encodeQwpQueryRequest()` takes the raw flags
 (`QWP_QUERY_FLAG_ERROR_POSITION`, `QWP_QUERY_FLAG_STATS`,
-`QWP_QUERY_FLAG_COUNT_ROWS`, `QWP_QUERY_FLAG_SKIP_ROWS` and
-`QWP_QUERY_FLAG_MAX_ROWS`) together with the `skipRows` and `maxRows` values the
-last two require, and `decodeQwpEgressMessageWithQueryFlags(bytes, queryFlags)`
+`QWP_QUERY_FLAG_COUNT_ROWS`, `QWP_QUERY_FLAG_SKIP_ROWS`,
+`QWP_QUERY_FLAG_MAX_ROWS`, `QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP` and
+`QWP_QUERY_FLAG_OMIT_BINARY_VALUES`) together with the `skipRows` and `maxRows`
+values the row-window flags require, and
+`decodeQwpEgressMessageWithQueryFlags(bytes, queryFlags)`
 reads the trailers those flags add to `RESULT_END`, `EXEC_DONE` and
-`QUERY_ERROR`. `decodeQwpEgressMessage(bytes)` keeps its single parameter, so it
-stays safe to pass straight to `map()`, and rejects those trailers.
+`QUERY_ERROR`. `QWP_QUERY_FLAG_OMIT_BINARY_VALUES` adds none: it empties the
+BINARY values of `RESULT_BATCH`, whose layout stays the same. Unlike the
+session, these functions do not check what the server supports: set
+`QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP` and `QWP_QUERY_FLAG_OMIT_BINARY_VALUES`
+only when `SERVER_INFO` carries version 3 besides `QUERY_DETAILS`. A server that
+advertises `QUERY_DETAILS` but speaks only version 1 ignores both, so its
+`RESULT_END` lacks the `designated_timestamp` trailer the decoder reads, and its
+version 1 `SERVER_INFO` looks like that of a newer server asked for version 1.
+`decodeQwpEgressMessage(bytes)` keeps its single parameter, so it stays safe to
+pass straight to `map()`, and rejects those trailers.
 
 ## Combined pooled client
 

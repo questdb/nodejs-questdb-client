@@ -556,12 +556,32 @@ data. Tune the default four-slot pool with the session's `bufferPoolSize`.
 A query can also ask for what `/exec` reports besides the rows. With
 `errorPosition: true` a `QwpEgressQueryError` carries `position`, the offset into
 the SQL string the error points at; `stats: true` adds compile, execution and
-client-wait times and JIT use to the completion as `stats`; and `countRows: true`
-adds the size of the whole result as `rowCount`. `skipRows` and `maxRows` read a
-result one page at a time, like SQL `LIMIT`. These options need a server that
-advertises the `QUERY_DETAILS` capability; see
+client-wait times and JIT use to the completion as `stats`; `countRows: true`
+adds the size of the whole result as `rowCount`; and `designatedTimestamp: true`
+adds the index of the result's designated timestamp column as
+`designatedTimestamp`. `skipRows` and `maxRows` read a result one page at a time,
+like SQL `LIMIT`, and `omitBinaryValues: true` leaves the bytes of BINARY values
+out, as `/exec` does: each non-null value arrives empty. These options need a
+server that
+advertises the `QUERY_DETAILS` capability, and `designatedTimestamp` and
+`omitBinaryValues` a QWP version 3 connection too; see
 [QWP.md](QWP.md#error-positions-statistics-row-counts-and-paging) for how older
 servers are handled.
+
+Query results carry INTERVAL and NULL columns on a server that speaks QWP
+version 3, which both runtimes ask for. An INTERVAL value is `{ lo, hi, unit }`:
+two bounds in microseconds or nanoseconds, both inclusive, or the plain integers
+of the `lo:hi` range that slices arrays, which excludes `hi`
+(`QWP_INTERVAL_UNIT`). Every value of a NULL column, the type of an untyped
+`NULL`, is `null`. A server that speaks only version 1 fails such a query.
+Version 3 also reports a STRING column as `QWP_COLUMN_TYPE.STRING` rather than
+VARCHAR, and a result column's schema names the `precision` of a DECIMAL column
+and the `dimensionality` of an array column. A Node query connection refuses
+QuestDB 9.4.0 to 9.4.2 and Enterprise 3.3.0 to 3.3.1, which answer its request
+for version 3 with version 2, an earlier query wire format. A browser
+connection, or a Node one with `maxVersion: 1`, runs at version 1 there and
+times out waiting for the `SERVER_INFO` frame those servers send only at
+version 2; see [QWP.md](QWP.md#interval-and-null-result-columns).
 
 `queryTimeoutMs` (connect-string key `query_timeout_ms`) sets the session's
 default query timeout; a per-query `timeoutMs` overrides it, and zero disables

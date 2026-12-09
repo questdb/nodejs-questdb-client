@@ -7,14 +7,17 @@ import {
   QWP_COMPRESSION_CODEC,
   QWP_EGRESS_CAPABILITY,
   QWP_QUERY_FLAG_COUNT_ROWS,
+  QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
+  QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
   QWP_RESET_MASK_DICTIONARY,
   QWP_STATUS,
   QwpBindSetter,
+  type QwpEgressMessage,
   QwpExecDoneMessage,
   type QwpNegotiatedEgressCompression,
   QwpProtocolError,
@@ -190,8 +193,9 @@ export interface QwpEgressQueryOptions {
    * come from the SQL engine, such as the cancellation `cancel()` sends, carry
    * no position.
    *
-   * Silently omitted, like `stats` and `countRows`, when the server does not
-   * advertise QUERY_DETAILS, so it is safe during a rolling upgrade.
+   * Silently omitted, like `stats`, `countRows` and `designatedTimestamp`,
+   * when the server does not advertise QUERY_DETAILS, so it is safe during a
+   * rolling upgrade.
    */
   errorPosition?: boolean;
   /**
@@ -210,6 +214,29 @@ export interface QwpEgressQueryOptions {
    * QUERY_DETAILS.
    */
   countRows?: boolean;
+  /**
+   * Ask the server which column of the result is its designated timestamp,
+   * which the result's completion then carries as `designatedTimestamp`: the
+   * column's index in the schema of the first batch, or -1 when the result has
+   * none, as QuestDB's `/exec` reports it in `timestamp`. Ignored by
+   * statements, and silently omitted when the server does not advertise
+   * QUERY_DETAILS or the connection negotiated a QWP version below 3: a
+   * server that advertises QUERY_DETAILS but speaks only version 1 predates
+   * the option, and its connections look like those of a newer server asked
+   * for version 1.
+   */
+  designatedTimestamp?: boolean;
+  /**
+   * Ask the server to leave the bytes of BINARY values out of the result, as
+   * QuestDB's `/exec` does, which sends every BINARY value as `[]`. Each
+   * non-null BINARY value then arrives empty, zero bytes long, and a null as
+   * null; the other columns are unchanged. The server neither copies nor
+   * sends the bytes. Ignored by statements, and silently omitted when the
+   * server does not advertise QUERY_DETAILS or the connection negotiated a
+   * QWP version below 3, as for `designatedTimestamp`: the server then sends
+   * the values in full.
+   */
+  omitBinaryValues?: boolean;
   /**
    * Rows to leave out at the start of the result set, like the offset of SQL
    * `LIMIT`. Zero, the default, leaves out none. A non-negative safe integer,
@@ -257,6 +284,8 @@ interface QwpReplayableQueryRequest {
   readonly errorPosition: boolean;
   readonly stats: boolean;
   readonly countRows: boolean;
+  readonly designatedTimestamp: boolean;
+  readonly omitBinaryValues: boolean;
   /** Absent rather than zero when no rows are skipped. */
   readonly skipRows?: number | bigint;
   readonly maxRows?: number | bigint;
@@ -273,6 +302,13 @@ export const QWP_DEFAULT_EGRESS_BUFFER_POOL_SIZE = 4;
 const MAX_UINT64 = 0xffffffffffffffffn;
 /** No RESULT_BATCH has been decoded yet; batch sequences start at zero. */
 const NO_DECODED_BATCH = -1n;
+/**
+ * The first QWP version whose servers honour the designated timestamp and the
+ * omission of BINARY values. Servers that advertise QUERY_DETAILS shipped
+ * before them, negotiate version 1, and would ignore both flags, ending a
+ * result without the `designated_timestamp` trailer the client would read.
+ */
+const VERSION_3_QUERY_FLAGS_VERSION = 3;
 function validateOptionalTimeout(
   value: number | undefined,
   name: string,
@@ -1575,6 +1611,8 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       errorPosition: options.errorPosition === true,
       stats: options.stats === true,
       countRows: options.countRows === true,
+      designatedTimestamp: options.designatedTimestamp === true,
+      omitBinaryValues: options.omitBinaryValues === true,
       // Skipping no rows is no row window, so it needs no capability.
       skipRows: skipRows === 0 || skipRows === 0n ? undefined : skipRows,
       maxRows,
@@ -1952,6 +1990,25 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     }
   }
 
+  /**
+   * Rejects a frame whose version is not the one the connection negotiated.
+   * Every frame the server sends carries that version, SERVER_INFO first, so
+   * a frame of another version is corrupt, as one of a version this client
+   * does not speak is.
+   */
+  private checkFrameVersion(message: QwpEgressMessage): void {
+    const serverInfo = this.currentServerInfo;
+    if (
+      serverInfo !== undefined &&
+      message.kind !== "server-info" &&
+      message.version !== serverInfo.version
+    ) {
+      throw new QwpProtocolError(
+        `QWP frame version ${message.version} does not match the negotiated version ${serverInfo.version}`,
+      );
+    }
+  }
+
   private async consumeMessages(): Promise<void> {
     try {
       for await (const payload of this.connection.messages) {
@@ -1960,6 +2017,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
             payload,
             this.responseQueryFlags,
           );
+          this.checkFrameVersion(message);
           switch (message.kind) {
             case "server-info":
               if (this.currentServerInfo) {
@@ -2332,13 +2390,24 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       if (request.errorPosition) queryFlags |= QWP_QUERY_FLAG_ERROR_POSITION;
       if (request.stats) queryFlags |= QWP_QUERY_FLAG_STATS;
       if (request.countRows) queryFlags |= QWP_QUERY_FLAG_COUNT_ROWS;
+      // These two came with version 3: below it they are dropped, as the
+      // reports above are without QUERY_DETAILS.
+      if (serverInfo.version >= VERSION_3_QUERY_FLAGS_VERSION) {
+        if (request.designatedTimestamp) {
+          queryFlags |= QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP;
+        }
+        if (request.omitBinaryValues) {
+          queryFlags |= QWP_QUERY_FLAG_OMIT_BINARY_VALUES;
+        }
+      }
       if (request.skipRows !== undefined) {
         queryFlags |= QWP_QUERY_FLAG_SKIP_ROWS;
       }
       if (request.maxRows !== undefined) queryFlags |= QWP_QUERY_FLAG_MAX_ROWS;
     } else if (hasRowWindow(request)) {
-      // The reports above are dropped on such an endpoint, as the dictionary
-      // reset is without QUERY_FLAGS, so they stay safe in a rolling upgrade.
+      // The reports above, and the omission of BINARY values, are dropped on
+      // such an endpoint, as the dictionary reset is without QUERY_FLAGS, so
+      // they stay safe in a rolling upgrade.
       // A row window cannot be: the server would stream every row. A replay
       // never gets here, see withdrawUnreplayable().
       throw new QwpEgressRowWindowUnsupportedError(request.requestId);
