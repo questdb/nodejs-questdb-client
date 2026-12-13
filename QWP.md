@@ -1933,21 +1933,70 @@ between a row window and SQL `LIMIT` in advance.
 The low-level `encodeQwpQueryRequest()` takes the raw flags
 (`QWP_QUERY_FLAG_ERROR_POSITION`, `QWP_QUERY_FLAG_STATS`,
 `QWP_QUERY_FLAG_COUNT_ROWS`, `QWP_QUERY_FLAG_SKIP_ROWS`,
-`QWP_QUERY_FLAG_MAX_ROWS`, `QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP` and
-`QWP_QUERY_FLAG_OMIT_BINARY_VALUES`) together with the `skipRows` and `maxRows`
-values the row-window flags require, and
+`QWP_QUERY_FLAG_MAX_ROWS`, `QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP`,
+`QWP_QUERY_FLAG_OMIT_BINARY_VALUES` and `QWP_QUERY_FLAG_SERVICE_ACCOUNT`)
+together with the `skipRows`, `maxRows` and `serviceAccount` values the
+row-window and service-account flags require, and
 `decodeQwpEgressMessageWithQueryFlags(bytes, queryFlags)`
 reads the trailers those flags add to `RESULT_END`, `EXEC_DONE` and
 `QUERY_ERROR`. `QWP_QUERY_FLAG_OMIT_BINARY_VALUES` adds none: it empties the
 BINARY values of `RESULT_BATCH`, whose layout stays the same. Unlike the
 session, these functions do not check what the server supports: set
 `QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP` and `QWP_QUERY_FLAG_OMIT_BINARY_VALUES`
-only when `SERVER_INFO` carries version 3 besides `QUERY_DETAILS`. A server that
+only when `SERVER_INFO` carries version 3 besides `QUERY_DETAILS`, and
+`QWP_QUERY_FLAG_SERVICE_ACCOUNT` only when it carries version 3 besides
+`QUERY_FLAGS`. A server that
 advertises `QUERY_DETAILS` but speaks only version 1 ignores both, so its
 `RESULT_END` lacks the `designated_timestamp` trailer the decoder reads, and its
 version 1 `SERVER_INFO` looks like that of a newer server asked for version 1.
 `decodeQwpEgressMessage(bytes)` keeps its single parameter, so it stays safe to
 pass straight to `map()`, and rejects those trailers.
+
+### Service accounts
+
+`ASSUME SERVICE ACCOUNT` and `EXIT SERVICE ACCOUNT` change the account the
+whole session runs as, not only the connection that ran them, as they do over
+`/exec`, so the account holds across failover and reconnects.
+
+```typescript
+const assume = await session.query("assume service account analytics");
+await assume.completion;
+console.info(session.serviceAccount); // "analytics"
+
+// The same without SQL; null runs the session as the user again.
+session.setServiceAccount("analytics");
+
+// One query as another account, which the session then runs as.
+const report = await session.query(sql, { serviceAccount: "reporting" });
+```
+
+- The session names the account it runs as with every query, and the server
+  checks with each that the user may still assume it, as `/exec` checks the
+  `qdbServiceAccount` cookie of every request. When the user may not, because
+  the grant was revoked or the account was dropped or disabled, that query
+  fails with a `QwpEgressQueryError`, and the session runs as the user again.
+- The server reports the account the connection runs as with the last frame of
+  each query, before its `completion` settles: `session.serviceAccount` reads
+  it, and a completion and a `QwpEgressQueryError` carry it as
+  `serviceAccount`, where "" stands for the user.
+- Null, for `setServiceAccount()` and for the `serviceAccount` query option,
+  means the account the connection opened as. That is the user, unless a
+  browser's `sessionBootstrap.serviceAccount` assumed a service account: its
+  `qdbServiceAccount` cookie opens every connection as that account, and the
+  session reads it from the report of its first query. A WebSocket cannot
+  clear the cookie, as an `/exec` response does, so on such a connection
+  `EXIT SERVICE ACCOUNT` lasts until the next query.
+- A `QwpQueryLease` has `serviceAccount` and `setServiceAccount()` too. Every
+  lease starts as the account its connection opened as: returning it discards
+  the account a query or `setServiceAccount()` set. For a pool whose leases
+  share one account, name it with the `serviceAccount` option of each query.
+- This needs a server that speaks QWP version 3 and advertises `QUERY_FLAGS`.
+  On a connection to an older server, `ASSUME SERVICE ACCOUNT` lasts as long as
+  the connection, and the session does not see it. A query that runs as a
+  service account rejects there with `QwpEgressServiceAccountUnsupportedError`
+  before anything is sent, rather than run as another account, and failover
+  treats it as it treats a row window: a query that would be replayed on such
+  an endpoint fails with that error instead.
 
 ## Combined pooled client
 
@@ -2158,6 +2207,8 @@ exhaustion raises `QwpPoolAcquireTimeoutError`. Query handles are single-flight,
 but separate borrowed handles run concurrently. Returning a handle with an active
 query sends `CANCEL` and waits for the session's bounded cancellation drain; a
 connection that cannot drain is closed instead of being handed to another borrower.
+A service account a borrower assumed lasts for its lease, see
+[Service accounts](#service-accounts).
 For a pooled query that accumulates consumed results, use a per-query reset callback:
 
 ```typescript
@@ -2230,54 +2281,55 @@ each to `default-N` while no client uses the directory, or start the pool once w
 
 The public error classes preserve enough context for policy decisions:
 
-| Error                                   | Meaning                                                                                                     |
-| --------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `QwpUpgradeError`                       | Classified authentication, role, version, capability, timeout, transport, or browser-opaque upgrade failure |
-| `QwpRoleMismatchError`                  | A connected endpoint's advertised role does not satisfy the requested egress target                         |
-| `QwpVersionMismatchError`               | The server advertised a QWP version this client does not support                                            |
-| `QwpFailoverError`                      | Every eligible endpoint in one connection sweep failed                                                      |
-| `QwpBrowserSessionBootstrapError`       | The browser REST session bootstrap was rejected; carries the HTTP status and body                           |
-| `QwpPoolAcquireTimeoutError`            | Every pooled connection is leased beyond the configured acquisition deadline                                |
-| `QwpPoolResourceError`                  | Creating a new pooled sender or query connection failed                                                     |
-| `QwpClientClosedError`                  | The pooled client or an individual returned lease is already closed                                         |
-| `QwpDurableAckUnavailableError`         | Durable acknowledgement was required but not negotiated                                                     |
-| `QwpOwnedByMismatchError`               | Node.js only: the server completed the upgrade without confirming the `ownedBy` owner                       |
-| `QwpProtocolError`                      | A QWP payload is malformed, truncated, or unsupported                                                       |
-| `QwpSendError`                          | Base class for a frame that could not be handed to the transport                                            |
-| `QwpSendClosedError`                    | The WebSocket was closed, or not open, when a frame was sent                                                |
-| `QwpSendTimeoutError`                   | A send did not drain before its deadline; delivery is unknown                                               |
-| `QwpSenderCloseTimeoutError`            | Sender shutdown could not publish, transmit RAM-backed frames, or ACK-drain committed frames in time        |
-| `QwpIngressNackError`                   | QuestDB rejected an ingress frame                                                                           |
-| `QwpIngressAckAbandonedError`           | A recovered frame was deliberately retired without a server ACK                                             |
-| `QwpIngressSessionClosedError`          | The ingress session is closed; pending ACK waits are rejected with it                                       |
-| `QwpBatchTooLargeError`                 | One encoded row cannot fit the effective ingress cap                                                        |
-| `QwpWriterRowError`                     | A compiled object-row writer rejected a value, naming its table, column and row                             |
-| `QwpUdpDatagramTooLargeError`           | One encoded row exceeds `max_datagram_size` and is rejected before transmission                             |
-| `QwpMemoryReplayFrameTooLargeError`     | One frame cannot fit the in-memory replay budget                                                            |
-| `QwpMemoryReplayBatchTooLargeError`     | One split logical batch cannot fit the in-memory replay budget                                              |
-| `QwpMemoryReplayAppendTimeoutError`     | The in-memory replay queue did not regain capacity before its append deadline                               |
-| `QwpReconnectExhaustedError`            | A synchronous ingress startup or an egress failover episode ran out of its reconnect budget                 |
-| `QwpReplayRejectedError`                | A replayed frame was rejected and retained for inspection                                                   |
-| `QwpReplayDictionaryError`              | A replay store cannot preserve the dictionary its delta frames require                                      |
-| `QwpReplayDictionaryPersistenceError`   | A dictionary sidecar append failed before its delta frame was published; retrying the batch is safe         |
-| `QwpUnrecoverableReplayDictionaryError` | The persisted dictionary cannot be restored, so recovered delta frames cannot be replayed                   |
-| `QwpReplayStoreFullError`               | The Node.js replay journal reached its configured size                                                      |
-| `QwpReplayStoreBatchTooLargeError`      | One split logical batch cannot fit in an empty Node.js replay journal                                       |
-| `QwpReplayStoreAppendTimeoutError`      | The Node.js replay journal did not regain capacity before the configured append deadline                    |
-| `QwpReplayStoreCheckpointError`         | A periodic Node.js replay-journal checkpoint failed; operations fail closed until a retry succeeds          |
-| `QwpReplayStoreLockedError`             | Another process owns the configured Node.js replay directory                                                |
-| `QwpReplayStoreError`                   | Base class for every Node.js replay-journal failure                                                         |
-| `QwpReplayStoreSegmentTooLargeError`    | One frame exceeds `sf_max_segment_bytes` and can never be journaled                                         |
-| `QwpReplayStoreCorruptionError`         | Durable journal bytes are structurally corrupt and cannot be replayed                                       |
-| `QwpReplayStoreQuarantinedError`        | Recovery preserved an unreplayable slot and continued on a fresh one                                        |
-| `QwpReplayStoreLockLostError`           | The directory lock token changed, so appending could overwrite the new owner's frames                       |
-| `QwpReplayStoreLockUnprovableError`     | The lock owner record is unreadable, so ownership could not be re-proved                                    |
-| `QwpEgressQueryError`                   | QuestDB returned a terminal query error                                                                     |
-| `QwpEgressSessionClosedError`           | The egress session or its connection is closed                                                              |
-| `QwpEgressQueryAbandonedError`          | Result iteration ended before the server completed the query                                                |
-| `QwpEgressQueryTimeoutError`            | The query ran past its timeout and was cancelled                                                            |
-| `QwpEgressQueryCancelTimeoutError`      | A cancelled query did not produce a terminal server response before the drain deadline                      |
-| `QwpEgressRowWindowUnsupportedError`    | A query asked an endpoint without the `QUERY_DETAILS` capability for a row window (`skipRows`, `maxRows`)   |
+| Error                                     | Meaning                                                                                                     |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `QwpUpgradeError`                         | Classified authentication, role, version, capability, timeout, transport, or browser-opaque upgrade failure |
+| `QwpRoleMismatchError`                    | A connected endpoint's advertised role does not satisfy the requested egress target                         |
+| `QwpVersionMismatchError`                 | The server advertised a QWP version this client does not support                                            |
+| `QwpFailoverError`                        | Every eligible endpoint in one connection sweep failed                                                      |
+| `QwpBrowserSessionBootstrapError`         | The browser REST session bootstrap was rejected; carries the HTTP status and body                           |
+| `QwpPoolAcquireTimeoutError`              | Every pooled connection is leased beyond the configured acquisition deadline                                |
+| `QwpPoolResourceError`                    | Creating a new pooled sender or query connection failed                                                     |
+| `QwpClientClosedError`                    | The pooled client or an individual returned lease is already closed                                         |
+| `QwpDurableAckUnavailableError`           | Durable acknowledgement was required but not negotiated                                                     |
+| `QwpOwnedByMismatchError`                 | Node.js only: the server completed the upgrade without confirming the `ownedBy` owner                       |
+| `QwpProtocolError`                        | A QWP payload is malformed, truncated, or unsupported                                                       |
+| `QwpSendError`                            | Base class for a frame that could not be handed to the transport                                            |
+| `QwpSendClosedError`                      | The WebSocket was closed, or not open, when a frame was sent                                                |
+| `QwpSendTimeoutError`                     | A send did not drain before its deadline; delivery is unknown                                               |
+| `QwpSenderCloseTimeoutError`              | Sender shutdown could not publish, transmit RAM-backed frames, or ACK-drain committed frames in time        |
+| `QwpIngressNackError`                     | QuestDB rejected an ingress frame                                                                           |
+| `QwpIngressAckAbandonedError`             | A recovered frame was deliberately retired without a server ACK                                             |
+| `QwpIngressSessionClosedError`            | The ingress session is closed; pending ACK waits are rejected with it                                       |
+| `QwpBatchTooLargeError`                   | One encoded row cannot fit the effective ingress cap                                                        |
+| `QwpWriterRowError`                       | A compiled object-row writer rejected a value, naming its table, column and row                             |
+| `QwpUdpDatagramTooLargeError`             | One encoded row exceeds `max_datagram_size` and is rejected before transmission                             |
+| `QwpMemoryReplayFrameTooLargeError`       | One frame cannot fit the in-memory replay budget                                                            |
+| `QwpMemoryReplayBatchTooLargeError`       | One split logical batch cannot fit the in-memory replay budget                                              |
+| `QwpMemoryReplayAppendTimeoutError`       | The in-memory replay queue did not regain capacity before its append deadline                               |
+| `QwpReconnectExhaustedError`              | A synchronous ingress startup or an egress failover episode ran out of its reconnect budget                 |
+| `QwpReplayRejectedError`                  | A replayed frame was rejected and retained for inspection                                                   |
+| `QwpReplayDictionaryError`                | A replay store cannot preserve the dictionary its delta frames require                                      |
+| `QwpReplayDictionaryPersistenceError`     | A dictionary sidecar append failed before its delta frame was published; retrying the batch is safe         |
+| `QwpUnrecoverableReplayDictionaryError`   | The persisted dictionary cannot be restored, so recovered delta frames cannot be replayed                   |
+| `QwpReplayStoreFullError`                 | The Node.js replay journal reached its configured size                                                      |
+| `QwpReplayStoreBatchTooLargeError`        | One split logical batch cannot fit in an empty Node.js replay journal                                       |
+| `QwpReplayStoreAppendTimeoutError`        | The Node.js replay journal did not regain capacity before the configured append deadline                    |
+| `QwpReplayStoreCheckpointError`           | A periodic Node.js replay-journal checkpoint failed; operations fail closed until a retry succeeds          |
+| `QwpReplayStoreLockedError`               | Another process owns the configured Node.js replay directory                                                |
+| `QwpReplayStoreError`                     | Base class for every Node.js replay-journal failure                                                         |
+| `QwpReplayStoreSegmentTooLargeError`      | One frame exceeds `sf_max_segment_bytes` and can never be journaled                                         |
+| `QwpReplayStoreCorruptionError`           | Durable journal bytes are structurally corrupt and cannot be replayed                                       |
+| `QwpReplayStoreQuarantinedError`          | Recovery preserved an unreplayable slot and continued on a fresh one                                        |
+| `QwpReplayStoreLockLostError`             | The directory lock token changed, so appending could overwrite the new owner's frames                       |
+| `QwpReplayStoreLockUnprovableError`       | The lock owner record is unreadable, so ownership could not be re-proved                                    |
+| `QwpEgressQueryError`                     | QuestDB returned a terminal query error                                                                     |
+| `QwpEgressSessionClosedError`             | The egress session or its connection is closed                                                              |
+| `QwpEgressQueryAbandonedError`            | Result iteration ended before the server completed the query                                                |
+| `QwpEgressQueryTimeoutError`              | The query ran past its timeout and was cancelled                                                            |
+| `QwpEgressQueryCancelTimeoutError`        | A cancelled query did not produce a terminal server response before the drain deadline                      |
+| `QwpEgressRowWindowUnsupportedError`      | A query asked an endpoint without the `QUERY_DETAILS` capability for a row window (`skipRows`, `maxRows`)   |
+| `QwpEgressServiceAccountUnsupportedError` | A query that runs as a service account reached an endpoint that cannot run it as one                        |
 
 Always close senders and sessions in `finally`. For a standalone sender, publication
 plus ACK draining is bounded by `closeFlushTimeoutMs`; the subsequent WebSocket closing

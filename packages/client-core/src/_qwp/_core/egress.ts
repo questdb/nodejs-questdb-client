@@ -9,12 +9,13 @@ import {
   QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
+  QWP_QUERY_FLAG_SERVICE_ACCOUNT,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
 } from "./constants";
 import { decodeQwpFrameUpTo, QwpFrameHeader } from "./frame";
 import { QwpProtocolError } from "./errors";
-import { readQwpVarint, writeQwpVarint } from "./varint";
+import { readQwpVarint, readQwpVarintNumber, writeQwpVarint } from "./varint";
 
 export interface QwpQueryRequest {
   requestId: number | bigint;
@@ -45,6 +46,13 @@ export interface QwpQueryRequest {
    * `QWP_QUERY_FLAG_MAX_ROWS` in `queryFlags`. At most 2^63 - 1.
    */
   maxRows?: number | bigint;
+  /**
+   * `service_account`, the service account the query runs as, "" for the
+   * account the connection opened as (see `QWP_QUERY_FLAG_SERVICE_ACCOUNT`).
+   * Required by, and only allowed with, `QWP_QUERY_FLAG_SERVICE_ACCOUNT` in
+   * `queryFlags`. Sent as it is: the server looks it up verbatim.
+   */
+  serviceAccount?: string;
 }
 
 /**
@@ -122,6 +130,12 @@ export interface QwpResultEndMessage extends QwpFrameHeader {
    * when the query asked for it (`QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP`).
    */
   designatedTimestamp?: number;
+  /**
+   * The service account the connection runs as after the query, "" for the
+   * user it authenticated as. Present when the query asked for it
+   * (`QWP_QUERY_FLAG_SERVICE_ACCOUNT`).
+   */
+  serviceAccount?: string;
 }
 
 export interface QwpQueryErrorMessage extends QwpFrameHeader {
@@ -138,6 +152,13 @@ export interface QwpQueryErrorMessage extends QwpFrameHeader {
    * query timeout on the server or `CANCEL QUERY`.
    */
   position?: number;
+  /**
+   * The service account the connection runs as after the failed query, "" for
+   * the user it authenticated as. Present when the query asked for it
+   * (`QWP_QUERY_FLAG_SERVICE_ACCOUNT`), unless the server rejected the request
+   * before it read the flags, which changes no account.
+   */
+  serviceAccount?: string;
 }
 
 export interface QwpExecDoneMessage extends QwpFrameHeader {
@@ -147,6 +168,12 @@ export interface QwpExecDoneMessage extends QwpFrameHeader {
   rowsAffected: bigint;
   /** Present when the query asked for it (`QWP_QUERY_FLAG_STATS`). */
   stats?: QwpQueryStats;
+  /**
+   * The service account the connection runs as after the statement, "" for
+   * the user it authenticated as. Present when the query asked for it
+   * (`QWP_QUERY_FLAG_SERVICE_ACCOUNT`).
+   */
+  serviceAccount?: string;
 }
 
 export interface QwpCacheResetMessage extends QwpFrameHeader {
@@ -251,6 +278,57 @@ function rowWindowField(
     : validateQwpRowWindowBound(value, name);
 }
 
+/**
+ * The service account a request names, which it must supply exactly when
+ * `QWP_QUERY_FLAG_SERVICE_ACCOUNT` is set, as UTF-8.
+ */
+function serviceAccountField(
+  queryFlags: bigint,
+  serviceAccount: string | undefined,
+): Uint8Array | undefined {
+  const flagged = hasQueryFlag(queryFlags, QWP_QUERY_FLAG_SERVICE_ACCOUNT);
+  if (flagged && serviceAccount === undefined) {
+    throw new Error(
+      "QWP_QUERY_FLAG_SERVICE_ACCOUNT in queryFlags requires serviceAccount",
+    );
+  }
+  if (!flagged && serviceAccount !== undefined) {
+    throw new Error(
+      "serviceAccount requires QWP_QUERY_FLAG_SERVICE_ACCOUNT in queryFlags",
+    );
+  }
+  return serviceAccount === undefined
+    ? undefined
+    : encodeUtf8(validateQwpServiceAccount(serviceAccount) ?? "");
+}
+
+/** Lone surrogates, which have no UTF-8 encoding to send. */
+const LONE_SURROGATE = /\p{Cs}/u;
+
+/**
+ * Validates the name of a service account to run as: a string without lone
+ * surrogates, which have no UTF-8 encoding, so the account sent would not be
+ * the one named. Returns it, or null for null, undefined and "", which name
+ * the account the connection opened as.
+ *
+ * @internal Shared with the query session. Not re-exported from the `_core`
+ * barrel.
+ */
+export function validateQwpServiceAccount(
+  serviceAccount: unknown,
+): string | null {
+  if (serviceAccount === undefined || serviceAccount === null) return null;
+  if (typeof serviceAccount !== "string") {
+    throw new TypeError("serviceAccount must be a string or null");
+  }
+  if (LONE_SURROGATE.test(serviceAccount)) {
+    throw new TypeError(
+      "serviceAccount must not contain lone UTF-16 surrogates",
+    );
+  }
+  return serviceAccount === "" ? null : serviceAccount;
+}
+
 /** Encodes the unframed client-to-server QUERY_REQUEST payload. */
 export function encodeQwpQueryRequest(request: QwpQueryRequest): Uint8Array {
   if (
@@ -310,9 +388,15 @@ export function encodeQwpQueryRequest(request: QwpQueryRequest): Uint8Array {
     request.maxRows ?? undefined,
     "maxRows",
   );
+  const serviceAccount = serviceAccountField(
+    queryFlags,
+    request.serviceAccount ?? undefined,
+  );
 
   const sql = encodeUtf8(request.sql);
-  const writer = new QwpByteWriter(32 + sql.length + bindPayload.length);
+  const writer = new QwpByteWriter(
+    32 + sql.length + bindPayload.length + (serviceAccount?.length ?? 0),
+  );
   writer.writeUint8(QWP_EGRESS_MESSAGE.QUERY_REQUEST);
   writer.writeBigUint64(requestId(request.requestId));
   writeQwpVarint(writer, sql.length);
@@ -324,6 +408,10 @@ export function encodeQwpQueryRequest(request: QwpQueryRequest): Uint8Array {
     writeQwpVarint(writer, queryFlags);
     if (skipRows !== undefined) writeQwpVarint(writer, skipRows);
     if (maxRows !== undefined) writeQwpVarint(writer, maxRows);
+    if (serviceAccount !== undefined) {
+      writeQwpVarint(writer, serviceAccount.length);
+      writer.writeBytes(serviceAccount);
+    }
   }
   return writer.toUint8Array();
 }
@@ -371,6 +459,15 @@ function readQueryStats(reader: QwpByteReader): QwpQueryStats {
 }
 
 /**
+ * Reads the `service_account` trailer: UTF-8 after its length as a varint, ""
+ * for the user the connection authenticated as.
+ */
+function readServiceAccount(reader: QwpByteReader): string {
+  const length = readQwpVarintNumber(reader, "service account length");
+  return reader.readUtf8(length, "service account");
+}
+
+/**
  * Reads the `designated_timestamp:i32` trailer: a column index, or -1 when the
  * result has no designated timestamp. Anything else names no column.
  */
@@ -406,10 +503,10 @@ export function decodeQwpEgressMessage(bytes: Uint8Array): QwpEgressMessage {
  * QUERY_REQUEST sent with `queryFlags`.
  *
  * The flags decide the trailers RESULT_END, EXEC_DONE and QUERY_ERROR end with
- * -- the row count, the statistics, the designated timestamp and the error
- * position -- which are read into the message and must be the last bytes of
- * the frame. Other messages do not depend on them, and with no flags set this
- * decodes as {@link decodeQwpEgressMessage} does.
+ * -- the row count, the statistics, the designated timestamp, the error
+ * position and the service account -- which are read into the message and must
+ * be the last bytes of the frame. Other messages do not depend on them, and
+ * with no flags set this decodes as {@link decodeQwpEgressMessage} does.
  */
 export function decodeQwpEgressMessageWithQueryFlags(
   bytes: Uint8Array,
@@ -516,6 +613,9 @@ function decodeEgressMessage(
         if (hasQueryFlag(queryFlags, QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP)) {
           end.designatedTimestamp = readDesignatedTimestamp(reader);
         }
+        if (hasQueryFlag(queryFlags, QWP_QUERY_FLAG_SERVICE_ACCOUNT)) {
+          end.serviceAccount = readServiceAccount(reader);
+        }
         reader.expectEnd("RESULT_END");
       }
       return end;
@@ -536,13 +636,15 @@ function decodeEgressMessage(
         // Optional even when asked for: a request the server rejects before
         // it has read the flags -- one that does not decode -- gets the
         // baseline frame, which ends with the message.
-        if (
-          hasQueryFlag(queryFlags, QWP_QUERY_FLAG_ERROR_POSITION) &&
-          reader.remaining > 0
-        ) {
-          const position = reader.readInt32("query error position");
-          // -1 marks an error that does not point into the SQL text.
-          if (position >= 0) error.position = position;
+        if (reader.remaining > 0) {
+          if (hasQueryFlag(queryFlags, QWP_QUERY_FLAG_ERROR_POSITION)) {
+            const position = reader.readInt32("query error position");
+            // -1 marks an error that does not point into the SQL text.
+            if (position >= 0) error.position = position;
+          }
+          if (hasQueryFlag(queryFlags, QWP_QUERY_FLAG_SERVICE_ACCOUNT)) {
+            error.serviceAccount = readServiceAccount(reader);
+          }
         }
         reader.expectEnd("QUERY_ERROR");
       }
@@ -562,6 +664,9 @@ function decodeEgressMessage(
       if (readTrailers) {
         if (hasQueryFlag(queryFlags, QWP_QUERY_FLAG_STATS)) {
           done.stats = readQueryStats(reader);
+        }
+        if (hasQueryFlag(queryFlags, QWP_QUERY_FLAG_SERVICE_ACCOUNT)) {
+          done.serviceAccount = readServiceAccount(reader);
         }
         reader.expectEnd("EXEC_DONE");
       }

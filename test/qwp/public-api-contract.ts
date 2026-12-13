@@ -69,6 +69,7 @@ import type {
   QwpEgressSession,
   QwpEgressQueryError,
   QwpEgressRowWindowUnsupportedError,
+  QwpEgressServiceAccountUnsupportedError,
   QwpEgressViewQuery,
   QwpQueryCompletion,
   QwpQueryStats,
@@ -184,6 +185,7 @@ const queryOptionsContract: QwpEgressQueryOptions = {
   omitBinaryValues: true,
   skipRows: 100,
   maxRows: 50n,
+  serviceAccount: "analytics",
 };
 
 // What the query-details options report: the error's position, and the
@@ -218,6 +220,35 @@ function queryDetailsContract(
   void jitCompiled;
   void position;
   void unsupportedRequestId;
+}
+
+// The service account a session, a lease and a query run as, and what a
+// server that cannot read it reports.
+function serviceAccountContract(
+  session: QwpEgressSession,
+  lease: QwpQueryLease,
+  error: QwpEgressQueryError,
+  unsupported: QwpEgressServiceAccountUnsupportedError,
+  completion: QwpQueryCompletion,
+): void {
+  const sessionAccount: string | null = session.serviceAccount;
+  const leaseAccount: string | null = lease.serviceAccount;
+  session.setServiceAccount("analytics");
+  session.setServiceAccount(null);
+  lease.setServiceAccount("analytics");
+  lease.setServiceAccount(null);
+  const asUser: QwpEgressQueryOptions = { serviceAccount: null };
+  const reported: string | undefined = completion.serviceAccount;
+  const errorReported: string | undefined = error.serviceAccount;
+  const refusedAccount: string = unsupported.serviceAccount;
+  const refusedRequestId: bigint = unsupported.requestId;
+  void sessionAccount;
+  void leaseAccount;
+  void asUser;
+  void reported;
+  void errorReported;
+  void refusedAccount;
+  void refusedRequestId;
 }
 
 // The query session's own options travel in each runtime's egress options.
@@ -702,6 +733,7 @@ void nodeOrphanRetrySignature;
 void nodeStoreAndForwardContract;
 void queryOptionsContract;
 void queryDetailsContract;
+void serviceAccountContract;
 void egressSessionOptionsContract;
 void fixedConnectionIngressContract;
 void fixedConnectionEgressContract;

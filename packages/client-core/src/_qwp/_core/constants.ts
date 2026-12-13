@@ -220,6 +220,25 @@ export const QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP = 0x80;
  * QUERY_DETAILS but speaks only version 1 ignores it, and sends the bytes.
  */
 export const QWP_QUERY_FLAG_OMIT_BINARY_VALUES = 0x100;
+/**
+ * `query_flags` bit: QUERY_REQUEST carries `service_account` (UTF-8 after its
+ * length as a varint) after `max_rows`, the service account the query runs as.
+ * The server checks that the user may assume the account, and fails the query
+ * when not, after which the connection runs as the user. An empty name runs
+ * the query as the account the connection opened as: the user it
+ * authenticated as, or the service account that the `qdbServiceAccount` cookie
+ * of a browser's upgrade names, checked the same way. A WebSocket cannot clear
+ * that cookie, so on such a connection `EXIT SERVICE ACCOUNT` lasts until the
+ * next query that names no account. RESULT_END, EXEC_DONE and QUERY_ERROR then
+ * end with `service_account` too, after the trailers of the other flags: the
+ * account the connection runs as after the query, empty for the user, which
+ * `ASSUME SERVICE ACCOUNT` and `EXIT SERVICE ACCOUNT` change, and the server
+ * when the user can no longer assume the account. A QUERY_ERROR the server
+ * sends without having read the request's flags ends with its message instead.
+ * Set it only on a QWP version 3 connection to a server that advertises
+ * QUERY_FLAGS: older servers do not know it.
+ */
+export const QWP_QUERY_FLAG_SERVICE_ACCOUNT = 0x200;
 export const QWP_RESET_MASK_DICTIONARY = 0x01;
 
 export const QWP_SERVER_ROLE = {

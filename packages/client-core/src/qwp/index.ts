@@ -22,6 +22,7 @@ export {
   QwpEgressQueryError,
   QwpEgressQueryTimeoutError,
   QwpEgressRowWindowUnsupportedError,
+  QwpEgressServiceAccountUnsupportedError,
   QwpEgressSession,
   QwpEgressSessionClosedError,
 } from "../_qwp/egress-session";

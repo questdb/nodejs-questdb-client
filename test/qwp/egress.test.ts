@@ -30,6 +30,7 @@ import {
   QWP_QUERY_FLAG_MAX_ROWS,
   QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
+  QWP_QUERY_FLAG_SERVICE_ACCOUNT,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
   QWP_RESET_MASK_DICTIONARY,
@@ -44,6 +45,7 @@ import {
   QwpEgressQueryError,
   QwpEgressQueryTimeoutError,
   QwpEgressRowWindowUnsupportedError,
+  QwpEgressServiceAccountUnsupportedError,
   QwpEgressSession,
   QwpEgressSessionClosedError,
   QwpProtocolError,
@@ -301,6 +303,30 @@ function execDone(
 /** The `designated_timestamp:i32` QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP appends. */
 function designatedTimestamp(index: number): TerminalTrailer {
   return (writer) => void writer.writeInt32(index);
+}
+
+/**
+ * The `service_account` QWP_QUERY_FLAG_SERVICE_ACCOUNT appends: UTF-8 after
+ * its length as a varint, "" for the user.
+ */
+function serviceAccountTrailer(name: string): TerminalTrailer {
+  return (writer) => writeString(writer, name);
+}
+
+/** Appends `trailer` to a whole frame, and grows the payload length to match. */
+function withTrailer(frame: Uint8Array, trailer: TerminalTrailer): Uint8Array {
+  const writer = new QwpByteWriter();
+  trailer(writer);
+  const bytes = writer.toUint8Array();
+  const grown = new Uint8Array(frame.length + bytes.length);
+  grown.set(frame);
+  grown.set(bytes, frame.length);
+  new DataView(grown.buffer).setUint32(
+    FRAME_PAYLOAD_LENGTH_OFFSET,
+    grown.length - QWP_HEADER_SIZE,
+    true,
+  );
+  return grown;
 }
 
 /** The statistics block QWP_QUERY_FLAG_STATS appends. */
@@ -846,6 +872,8 @@ function queryError(
   status: number = QWP_STATUS.PARSE_ERROR,
   /** The position trailer of QWP_QUERY_FLAG_ERROR_POSITION, when sent. */
   position?: number,
+  /** The trailer of QWP_QUERY_FLAG_SERVICE_ACCOUNT, when sent. */
+  serviceAccount?: string,
 ): Uint8Array {
   const bytes = new TextEncoder().encode(message);
   const payload = new QwpByteWriter();
@@ -856,6 +884,7 @@ function queryError(
     .writeUint16(bytes.length)
     .writeBytes(bytes);
   if (position !== undefined) payload.writeInt32(position);
+  if (serviceAccount !== undefined) writeString(payload, serviceAccount);
   return encodeQwpFrame(payload.toUint8Array());
 }
 
@@ -898,6 +927,8 @@ class FakeConnection implements QwpBinaryConnection {
 
 /** The version byte of the QWP header, after the four-byte magic. */
 const FRAME_VERSION_OFFSET = 4;
+/** The payload length of the QWP header, a uint32 after the table count. */
+const FRAME_PAYLOAD_LENGTH_OFFSET = 8;
 
 /**
  * A connection to a server that negotiated QWP `version`: every frame it
@@ -905,11 +936,38 @@ const FRAME_VERSION_OFFSET = 4;
  * such a server does.
  */
 class VersionedFakeConnection extends FakeConnection {
+  /**
+   * The account a server reports for a session that names its account with
+   * every query, as it does on a version 3 connection with QUERY_FLAGS: each
+   * RESULT_END, EXEC_DONE and QUERY_ERROR received then ends with it, as the
+   * account the connection runs as after the query. Undefined, the default,
+   * receives the frames as built.
+   */
+  serviceAccountReport?: string;
+
   constructor(private readonly version: number) {
     super();
   }
 
   override receive(payload: Uint8Array): void {
+    const kind = payload[QWP_HEADER_SIZE];
+    const isTerminal =
+      kind === QWP_EGRESS_MESSAGE.RESULT_END ||
+      kind === QWP_EGRESS_MESSAGE.EXEC_DONE ||
+      kind === QWP_EGRESS_MESSAGE.QUERY_ERROR;
+    this.receiveAsIs(
+      isTerminal && this.serviceAccountReport !== undefined
+        ? withTrailer(payload, serviceAccountTrailer(this.serviceAccountReport))
+        : payload,
+    );
+  }
+
+  /**
+   * Receives the frame without the service account the server would report:
+   * the baseline QUERY_ERROR of a request the server did not read, or a frame
+   * a test breaks on purpose.
+   */
+  receiveAsIs(payload: Uint8Array): void {
     const frame = payload.slice();
     frame[FRAME_VERSION_OFFSET] = this.version;
     super.receive(frame);
@@ -4776,6 +4834,7 @@ describe("QwpEgressSession", () => {
 describe("QwpEgressSession query details", () => {
   const DETAILS =
     QWP_EGRESS_CAPABILITY.QUERY_FLAGS | QWP_EGRESS_CAPABILITY.QUERY_DETAILS;
+  const SERVICE_ACCOUNT = QWP_QUERY_FLAG_SERVICE_ACCOUNT;
   // Per-query timeouts own capability 0x08 and flag 0x02 in released clients
   // (c-questdb-client 7.2.0 and the Python client built on it), which send the
   // flag, followed by timeout_ms, to a server that advertises the capability.
@@ -4797,12 +4856,41 @@ describe("QwpEgressSession query details", () => {
   async function openSession(
     capabilities: number = DETAILS,
     version: number = QWP_EGRESS_MAX_VERSION,
-  ): Promise<{ connection: FakeConnection; session: QwpEgressSession }> {
+  ): Promise<{
+    connection: VersionedFakeConnection;
+    session: QwpEgressSession;
+  }> {
     const connection = new VersionedFakeConnection(version);
     const session = createQwpEgressSession(connection);
     connection.receive(serverInfo(capabilities));
     await session.ready;
+    // Such a session names its account with every query: the server reports
+    // the account, the user's, with each terminal frame.
+    if (
+      version >= 3 &&
+      (capabilities & QWP_EGRESS_CAPABILITY.QUERY_FLAGS) !== 0
+    ) {
+      connection.serviceAccountReport = "";
+    }
     return { connection, session };
+  }
+
+  /**
+   * The bytes a request carries after its bind section on a version 3
+   * connection with QUERY_FLAGS: `flags`, which always name the service
+   * account, as a varint, the fields of the other flags, and the empty name
+   * of the user's account.
+   */
+  function flagged(flags: number, ...fields: number[]): number[] {
+    const bytes: number[] = [];
+    for (let value = flags | SERVICE_ACCOUNT; ; value >>>= 7) {
+      if (value < 0x80) {
+        bytes.push(value);
+        break;
+      }
+      bytes.push((value & 0x7f) | 0x80);
+    }
+    return [...bytes, ...fields, 0x00];
   }
 
   /** The bytes a QUERY_REQUEST carries after its bind section. */
@@ -4828,23 +4916,27 @@ describe("QwpEgressSession query details", () => {
       return requestTail(connection.sent[0], query.requestId, "select 1");
     };
 
-    // The designated timestamp's 0x80 and the omission of BINARY values'
-    // 0x100 make the flags a two-byte varint.
+    // Every request names its service account, the user's empty name here,
+    // which follows the fields of the other flags; the designated
+    // timestamp's 0x80 and the omission of BINARY values' 0x100 would make
+    // the flags a two-byte varint even without the service account's 0x200.
     expect(await capture(DETAILS, ALL_DETAILS)).toEqual([
       0x80 |
         QWP_QUERY_FLAG_ERROR_POSITION |
         QWP_QUERY_FLAG_STATS |
         QWP_QUERY_FLAG_COUNT_ROWS,
       (QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP |
-        QWP_QUERY_FLAG_OMIT_BINARY_VALUES) >>
+        QWP_QUERY_FLAG_OMIT_BINARY_VALUES |
+        SERVICE_ACCOUNT) >>
         7,
+      0x00,
     ]);
-    expect(await capture(DETAILS, { designatedTimestamp: true })).toEqual([
-      0x80, 0x01,
-    ]);
-    expect(await capture(DETAILS, { omitBinaryValues: true })).toEqual([
-      0x80, 0x02,
-    ]);
+    expect(await capture(DETAILS, { designatedTimestamp: true })).toEqual(
+      flagged(QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP),
+    );
+    expect(await capture(DETAILS, { omitBinaryValues: true })).toEqual(
+      flagged(QWP_QUERY_FLAG_OMIT_BINARY_VALUES),
+    );
     // The window values follow the flags, skip_rows first; 300 takes two
     // varint bytes.
     // Every flag bit but 0x02, which per-query timeouts own.
@@ -4855,32 +4947,32 @@ describe("QwpEgressSession query details", () => {
         skipRows: 300,
         maxRows: 0n,
       }),
-    ).toEqual([0xfd, 0x03, 0xac, 0x02, 0x00]);
+    ).toEqual([0xfd, 0x07, 0xac, 0x02, 0x00, 0x00]);
     // Skipping no rows is no row window.
-    expect(await capture(DETAILS, { skipRows: 0, maxRows: 5 })).toEqual([
-      QWP_QUERY_FLAG_MAX_ROWS,
-      5,
-    ]);
-    expect(await capture(DETAILS, { skipRows: 0n })).toEqual([]);
-    expect(await capture(DETAILS)).toEqual([]);
+    expect(await capture(DETAILS, { skipRows: 0, maxRows: 5 })).toEqual(
+      flagged(QWP_QUERY_FLAG_MAX_ROWS, 5),
+    );
+    expect(await capture(DETAILS, { skipRows: 0n })).toEqual(flagged(0));
+    expect(await capture(DETAILS)).toEqual(flagged(0));
     // A server without the capability is sent the request it understands,
     // as one without QUERY_FLAGS is for resetDictionary.
     expect(
       await capture(QWP_EGRESS_CAPABILITY.QUERY_FLAGS, ALL_DETAILS),
-    ).toEqual([]);
+    ).toEqual(flagged(0));
     expect(
       await capture(QWP_EGRESS_CAPABILITY.QUERY_FLAGS, {
         ...ALL_DETAILS,
         resetDictionary: true,
       }),
-    ).toEqual([QWP_QUERY_FLAG_RESET_DICTIONARY]);
+    ).toEqual(flagged(QWP_QUERY_FLAG_RESET_DICTIONARY));
     // So is a server with per-query timeouts but without the query details.
     expect(
       await capture(
         QWP_EGRESS_CAPABILITY.QUERY_FLAGS | QUERY_TIMEOUT_CAPABILITY,
         { ...ALL_DETAILS, resetDictionary: true },
       ),
-    ).toEqual([QWP_QUERY_FLAG_RESET_DICTIONARY]);
+    ).toEqual(flagged(QWP_QUERY_FLAG_RESET_DICTIONARY));
+    // Without QUERY_FLAGS no flag at all: not even the service account.
     expect(await capture(0, { ...ALL_DETAILS, skipRows: 0 })).toEqual([]);
   });
 
@@ -5009,14 +5101,16 @@ describe("QwpEgressSession query details", () => {
     });
     expect(
       requestTail(connection.sent[0], query.requestId, "select * from x"),
-    ).toEqual([
-      QWP_QUERY_FLAG_STATS |
-        QWP_QUERY_FLAG_COUNT_ROWS |
-        QWP_QUERY_FLAG_SKIP_ROWS |
-        QWP_QUERY_FLAG_MAX_ROWS,
-      10,
-      3,
-    ]);
+    ).toEqual(
+      flagged(
+        QWP_QUERY_FLAG_STATS |
+          QWP_QUERY_FLAG_COUNT_ROWS |
+          QWP_QUERY_FLAG_SKIP_ROWS |
+          QWP_QUERY_FLAG_MAX_ROWS,
+        10,
+        3,
+      ),
+    );
     connection.receive(firstResultBatch(query.requestId));
     connection.receive(
       resultEnd(query.requestId, 3n, 0n, (writer) => {
@@ -5042,12 +5136,12 @@ describe("QwpEgressSession query details", () => {
       },
     });
 
-    // The next query asks for nothing, so it is sent without flags and its
-    // baseline RESULT_END is read without trailers.
+    // The next query asks for nothing, so it is sent with the service account
+    // alone, and its RESULT_END is read with that trailer alone.
     const plain = await session.query("select * from x");
     expect(
       requestTail(connection.sent[1], plain.requestId, "select * from x"),
-    ).toEqual([]);
+    ).toEqual(flagged(0));
     // The connection's dictionary already holds the first query's two symbols.
     connection.receive(symbolDeltaBatch(plain.requestId, 0, 2, [], 1));
     connection.receive(resultEnd(plain.requestId, 1n, 0n));
@@ -5103,12 +5197,12 @@ describe("QwpEgressSession query details", () => {
     expect(viewsDone).not.toHaveProperty("rowCount");
     expect(viewsDone).not.toHaveProperty("stats");
 
-    // A query that does not ask is sent without the flag, and its baseline
-    // RESULT_END carries none.
+    // A query that does not ask is sent without the flag, and its RESULT_END
+    // carries no designated timestamp.
     const plain = await session.query("select * from x");
     expect(
       requestTail(connection.sent[2], plain.requestId, "select * from x"),
-    ).toEqual([]);
+    ).toEqual(flagged(0));
     connection.receive(symbolDeltaBatch(plain.requestId, 0, 2, [], 1));
     connection.receive(resultEnd(plain.requestId, 1n, 0n));
     for await (const batch of plain) expect(batch.rowCount).toBe(1);
@@ -5126,7 +5220,9 @@ describe("QwpEgressSession query details", () => {
     // The flag carries no field of its own.
     expect(
       requestTail(connection.sent[0], query.requestId, "select b from x"),
-    ).toEqual([0x80 | QWP_QUERY_FLAG_COUNT_ROWS, 0x02]);
+    ).toEqual(
+      flagged(QWP_QUERY_FLAG_COUNT_ROWS | QWP_QUERY_FLAG_OMIT_BINARY_VALUES),
+    );
     // The server sends each non-null value empty and a null as null, and adds
     // no trailer for the flag.
     connection.receive(
@@ -5161,7 +5257,7 @@ describe("QwpEgressSession query details", () => {
     );
     expect(
       requestTail(connection.sent[1], views.requestId, "select b from x"),
-    ).toEqual([0x80, 0x02]);
+    ).toEqual(flagged(QWP_QUERY_FLAG_OMIT_BINARY_VALUES));
     connection.receive(binaryResultBatch(views.requestId, [null, empty]));
     connection.receive(resultEnd(views.requestId, 2n));
     await expect(views.completion).resolves.toMatchObject({
@@ -5174,7 +5270,7 @@ describe("QwpEgressSession query details", () => {
     const plain = await session.query("select b from x");
     expect(
       requestTail(connection.sent[2], plain.requestId, "select b from x"),
-    ).toEqual([]);
+    ).toEqual(flagged(0));
     connection.receive(
       binaryResultBatch(plain.requestId, [Uint8Array.of(1, 2, 3), null]),
     );
@@ -5285,12 +5381,22 @@ describe("QwpEgressSession query details", () => {
       ),
     ).resolves.toBeUndefined();
     // A request the server cannot decode is answered with the baseline frame,
-    // flags or not.
-    await expect(
-      positionOf("select 3", (requestId) =>
-        queryError(requestId, "incomplete varint: buffer underflow"),
-      ),
-    ).resolves.toBeUndefined();
+    // flags or not, which carries no service account either.
+    const undecodable = await session.query("select 3", {
+      errorPosition: true,
+    });
+    connection.receiveAsIs(
+      queryError(undecodable.requestId, "incomplete varint: buffer underflow"),
+    );
+    const baseline = await undecodable.completion.catch(
+      (caught: unknown) => caught,
+    );
+    expect(baseline).toBeInstanceOf(QwpEgressQueryError);
+    expect(baseline).toMatchObject({
+      message: "incomplete varint: buffer underflow",
+      position: undefined,
+      serviceAccount: undefined,
+    });
     // Zero is the start of the statement, and reported as such.
     await expect(
       positionOf("COPY t FROM stdin", (requestId) =>
@@ -5371,7 +5477,7 @@ describe("QwpEgressSession query details", () => {
     const query = await session.query("select 1", { skipRows: 0 });
     expect(
       requestTail(connection.sent[0], query.requestId, "select 1"),
-    ).toEqual([]);
+    ).toEqual(flagged(0));
     connection.receive(resultEnd(query.requestId, 0n, 0n));
     await expect(query.completion).resolves.toMatchObject({
       kind: "result-end",
@@ -5454,6 +5560,219 @@ describe("QwpEgressSession query details", () => {
       await session.close();
     },
   );
+
+  describe("service account", () => {
+    // 2-, 3- and 4-byte UTF-8 characters
+    const UNICODE_ACCOUNT = "s\u00e9rvice \u20ac\uD834\uDD1E";
+
+    /**
+     * The bytes a request carries after its bind section when it names
+     * `account` and sets no other flag.
+     */
+    function namingAccount(account: string): number[] {
+      const bytes = Array.from(new TextEncoder().encode(account));
+      // 0x200 as a varint, then the name's length, below 0x80 here
+      return [0x80, 0x04, bytes.length, ...bytes];
+    }
+
+    async function run(
+      connection: VersionedFakeConnection,
+      session: QwpEgressSession,
+      sql: string,
+      reply: (requestId: bigint) => Uint8Array = (requestId) =>
+        execDone(requestId),
+      options: QwpEgressQueryOptions = {},
+    ): Promise<{ tail: number[]; outcome: unknown }> {
+      const query = await session.query(sql, options);
+      const tail = requestTail(connection.sent.at(-1)!, query.requestId, sql);
+      connection.receive(reply(query.requestId));
+      const outcome = await query.completion.catch((caught: unknown) => caught);
+      return { tail, outcome };
+    }
+
+    it("names the account with every query and takes the one each reports", async () => {
+      // As ASSUME SERVICE ACCOUNT, EXIT SERVICE ACCOUNT and a revoked grant
+      // leave the connection: the session takes the account a query reports
+      // before its completion settles, and names it with the next query.
+      const { connection, session } = await openSession();
+      expect(session.serviceAccount).toBeNull();
+
+      const first = await run(connection, session, "select 1");
+      expect(first.tail).toEqual(namingAccount(""));
+      expect(first.outcome).toMatchObject({ serviceAccount: "" });
+
+      connection.serviceAccountReport = UNICODE_ACCOUNT;
+      const assumed = await run(connection, session, "assume");
+      expect(assumed.tail).toEqual(namingAccount(""));
+      expect(assumed.outcome).toMatchObject({
+        kind: "exec-done",
+        serviceAccount: UNICODE_ACCOUNT,
+      });
+      expect(session.serviceAccount).toBe(UNICODE_ACCOUNT);
+
+      // a result reports it too
+      const selected = await run(connection, session, "select 2", (requestId) =>
+        resultEnd(requestId, 0n),
+      );
+      expect(selected.tail).toEqual(namingAccount(UNICODE_ACCOUNT));
+      expect(selected.outcome).toMatchObject({
+        kind: "result-end",
+        serviceAccount: UNICODE_ACCOUNT,
+      });
+
+      // revoked: the query fails, and the connection runs as the user
+      connection.serviceAccountReport = "";
+      const revoked = await run(connection, session, "select 3", (requestId) =>
+        queryError(
+          requestId,
+          "User cannot assume service account",
+          QWP_STATUS.SECURITY_ERROR,
+        ),
+      );
+      expect(revoked.tail).toEqual(namingAccount(UNICODE_ACCOUNT));
+      expect(revoked.outcome).toBeInstanceOf(QwpEgressQueryError);
+      expect(revoked.outcome).toMatchObject({
+        status: QWP_STATUS.SECURITY_ERROR,
+        serviceAccount: "",
+      });
+      expect(session.serviceAccount).toBeNull();
+
+      const after = await run(connection, session, "select 4");
+      expect(after.tail).toEqual(namingAccount(""));
+      await session.close();
+    });
+
+    it("keeps the account when the server reports none", async () => {
+      // The baseline QUERY_ERROR of a request the server did not read changed
+      // no account.
+      const { connection, session } = await openSession();
+      session.setServiceAccount("sa");
+      const query = await session.query("select 1");
+      connection.receiveAsIs(
+        queryError(query.requestId, "incomplete varint: buffer underflow"),
+      );
+      const error = await query.completion.catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(QwpEgressQueryError);
+      expect(error).toMatchObject({ serviceAccount: undefined });
+      expect(session.serviceAccount).toBe("sa");
+
+      connection.serviceAccountReport = "sa";
+      expect((await run(connection, session, "select 2")).tail).toEqual(
+        namingAccount("sa"),
+      );
+      await session.close();
+    });
+
+    it("runs a query as the account its options name", async () => {
+      const { connection, session } = await openSession();
+      session.setServiceAccount("sa");
+      // another account, which the session then runs as, as the server reports
+      connection.serviceAccountReport = "sb";
+      const other = await run(connection, session, "select 1", undefined, {
+        serviceAccount: "sb",
+      });
+      expect(other.tail).toEqual(namingAccount("sb"));
+      expect(session.serviceAccount).toBe("sb");
+      // null and "" name the user
+      connection.serviceAccountReport = "";
+      for (const serviceAccount of [null, ""]) {
+        session.setServiceAccount("sb");
+        const user = await run(connection, session, "select 2", undefined, {
+          serviceAccount,
+        });
+        expect(user.tail).toEqual(namingAccount(""));
+        expect(session.serviceAccount).toBeNull();
+      }
+      // undefined names the session's
+      session.setServiceAccount("sa");
+      connection.serviceAccountReport = "sa";
+      const own = await run(connection, session, "select 3", undefined, {
+        serviceAccount: undefined,
+      });
+      expect(own.tail).toEqual(namingAccount("sa"));
+      await session.close();
+    });
+
+    it("validates the account before anything is sent", async () => {
+      const { connection, session } = await openSession();
+      for (const bad of [42, {}, "a\uD800", "\uDC00b"]) {
+        expect(() => session.setServiceAccount(bad as string)).toThrow(
+          TypeError,
+        );
+        await expect(
+          session.query("select 1", { serviceAccount: bad as string }),
+        ).rejects.toThrow(TypeError);
+      }
+      expect(connection.sent).toEqual([]);
+      session.setServiceAccount("sa");
+      session.setServiceAccount("");
+      expect(session.serviceAccount).toBeNull();
+      session.setServiceAccount("sa");
+      session.setServiceAccount(null);
+      expect(session.serviceAccount).toBeNull();
+      await session.close();
+    });
+
+    it("refuses an account a server cannot read before sending anything", async () => {
+      // A version 1 connection, or one without QUERY_FLAGS, would run the
+      // query as the user. Such a session names no account, the user's
+      // included, and runs queries as the user once it no longer names one.
+      for (const [capabilities, version] of [
+        [DETAILS, QWP_VERSION],
+        [QWP_EGRESS_CAPABILITY.QUERY_DETAILS, QWP_EGRESS_MAX_VERSION],
+      ] as const) {
+        const { connection, session } = await openSession(
+          capabilities,
+          version,
+        );
+        session.setServiceAccount("sa");
+        const refused = await session
+          .query("select 1")
+          .catch((caught: unknown) => caught);
+        expect(refused).toBeInstanceOf(QwpEgressServiceAccountUnsupportedError);
+        expect(refused).toMatchObject({
+          name: "QwpEgressServiceAccountUnsupportedError",
+          serviceAccount: "sa",
+          message: expect.stringContaining("QWP version 3 and QUERY_FLAGS"),
+        });
+        await expect(
+          session.query("select 1", { serviceAccount: "sb" }),
+        ).rejects.toBeInstanceOf(QwpEgressServiceAccountUnsupportedError);
+        expect(connection.sent).toEqual([]);
+        expect(session.serviceAccount).toBe("sa");
+
+        session.setServiceAccount(null);
+        const query = await session.query("select 1");
+        expect(
+          requestTail(connection.sent[0], query.requestId, "select 1"),
+        ).toEqual([]);
+        connection.receive(execDone(query.requestId));
+        await expect(query.completion).resolves.not.toHaveProperty(
+          "serviceAccount",
+        );
+        await session.close();
+      }
+    });
+
+    it("fails a session whose terminal frame lacks the account or garbles it", async () => {
+      for (const trailer of [
+        undefined,
+        // a length that runs past the frame
+        (writer: QwpByteWriter) => void writeQwpVarint(writer, 3),
+        // not UTF-8
+        (writer: QwpByteWriter) => {
+          writeQwpVarint(writer, 1);
+          writer.writeUint8(0xff);
+        },
+      ]) {
+        const { connection, session } = await openSession();
+        const query = await session.query("select 1");
+        connection.receiveAsIs(execDone(query.requestId, 1n, trailer));
+        await expect(query.completion).rejects.toBeInstanceOf(QwpProtocolError);
+        await session.close();
+      }
+    });
+  });
 });
 
 /** A QWP frame of the given version, as a version 3 query connection gets. */
@@ -5879,7 +6198,10 @@ describe("QWP version 3 result columns", () => {
     );
     connection.receive(
       versionedFrame(
-        resultEnd(query.requestId, 4n).subarray(QWP_HEADER_SIZE),
+        // the session named its service account, the user's
+        resultEnd(query.requestId, 4n, 0n, serviceAccountTrailer("")).subarray(
+          QWP_HEADER_SIZE,
+        ),
         3,
       ),
     );
