@@ -5861,17 +5861,21 @@ describe("QwpEgressSession query details", () => {
         expect(connection.sent).toEqual([]);
         expect(session.serviceAccount).toBe("sa");
 
-        // Null names the account the connection opened as, which needs no
-        // account on the wire, whatever account the session holds.
-        const asOpened = await session.query("select 1", {
-          serviceAccount: null,
-        });
-        expect(
-          requestTail(connection.sent[0], asOpened.requestId, "select 1"),
-        ).toEqual([]);
-        connection.receive(execDone(asOpened.requestId));
-        await asOpened.completion;
-        expect(session.serviceAccount).toBe("sa");
+        // Null and "" name the account the connection opened as, which needs
+        // no account on the wire, whatever account the session holds.
+        for (const serviceAccount of [null, ""] as const) {
+          const asOpened = await session.query("select 1", { serviceAccount });
+          expect(
+            requestTail(
+              connection.sent.at(-1)!,
+              asOpened.requestId,
+              "select 1",
+            ),
+          ).toEqual([]);
+          connection.receive(execDone(asOpened.requestId));
+          await asOpened.completion;
+          expect(session.serviceAccount).toBe("sa");
+        }
 
         session.setServiceAccount(null);
         // A name in the query's options is refused as the session's is.
@@ -5880,7 +5884,7 @@ describe("QwpEgressSession query details", () => {
         ).rejects.toBeInstanceOf(QwpEgressServiceAccountUnsupportedError);
         const query = await session.query("select 1");
         expect(
-          requestTail(connection.sent[1], query.requestId, "select 1"),
+          requestTail(connection.sent.at(-1)!, query.requestId, "select 1"),
         ).toEqual([]);
         connection.receive(execDone(query.requestId));
         await expect(query.completion).resolves.not.toHaveProperty(
