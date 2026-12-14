@@ -1776,6 +1776,37 @@ describe("QWP result batch decoder", () => {
     }
   });
 
+  it("keeps the leading U+FEFF of VARCHAR and STRING values", () => {
+    // Values are length-delimited, not streams with a signature: a decoder
+    // that consumed a leading byte order mark would make "\uFEFFa" read as
+    // "a", unlike the bytes getUtf8View() returns.
+    const values = [
+      Uint8Array.of(0xef, 0xbb, 0xbf, 0x61),
+      Uint8Array.of(0xef, 0xbb, 0xbf),
+      Uint8Array.of(0x61),
+    ];
+    const expected = ["\uFEFFa", "\uFEFF", "a"];
+    for (const type of [QWP_COLUMN_TYPE.VARCHAR, QWP_COLUMN_TYPE.STRING]) {
+      const message = decodeQwpEgressMessage(
+        variableWidthResultBatch(0n, "v", type, values),
+      );
+      if (message.kind !== "result-batch")
+        throw new Error("unexpected message");
+
+      const batch = new QwpResultBatchDecoder().decode(message);
+      expect(batch.columns[0].values).toEqual(expected);
+
+      const view = new QwpResultBatchDecoder().decodeView(message);
+      const column = view.column(0);
+      const rows = [0, 1, 2];
+      expect(rows.map((row) => column.getString(row))).toEqual(expected);
+      expect(rows.map((row) => column.get(row))).toEqual(expected);
+      expect(rows.map((row) => view.row(row).getString(0))).toEqual(expected);
+      expect(view.materialize().columns[0].values).toEqual(expected);
+      view.release();
+    }
+  });
+
   it("rejects a column name that is not valid UTF-8", () => {
     // The server encodes names, symbols and messages itself, so a malformed
     // one is a corrupt frame, unlike a VARCHAR value.
@@ -5830,10 +5861,26 @@ describe("QwpEgressSession query details", () => {
         expect(connection.sent).toEqual([]);
         expect(session.serviceAccount).toBe("sa");
 
+        // Null names the account the connection opened as, which needs no
+        // account on the wire, whatever account the session holds.
+        const asOpened = await session.query("select 1", {
+          serviceAccount: null,
+        });
+        expect(
+          requestTail(connection.sent[0], asOpened.requestId, "select 1"),
+        ).toEqual([]);
+        connection.receive(execDone(asOpened.requestId));
+        await asOpened.completion;
+        expect(session.serviceAccount).toBe("sa");
+
         session.setServiceAccount(null);
+        // A name in the query's options is refused as the session's is.
+        await expect(
+          session.query("select 1", { serviceAccount: "sb" }),
+        ).rejects.toBeInstanceOf(QwpEgressServiceAccountUnsupportedError);
         const query = await session.query("select 1");
         expect(
-          requestTail(connection.sent[0], query.requestId, "select 1"),
+          requestTail(connection.sent[1], query.requestId, "select 1"),
         ).toEqual([]);
         connection.receive(execDone(query.requestId));
         await expect(query.completion).resolves.not.toHaveProperty(

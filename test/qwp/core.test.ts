@@ -39,6 +39,7 @@ import {
   QWP_QUERY_FLAG_MAX_ROWS,
   QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
+  QWP_QUERY_FLAG_SERVICE_ACCOUNT,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
   QWP_STATUS,
@@ -1364,7 +1365,7 @@ describe("QWP egress codec", () => {
     const baseline = encodeQwpQueryRequest({ requestId: 9n, sql: "select 42" });
     const windowed = (
       queryFlags: number | bigint,
-      window: Pick<QwpQueryRequest, "skipRows" | "maxRows">,
+      window: Pick<QwpQueryRequest, "skipRows" | "maxRows" | "serviceAccount">,
     ): Uint8Array =>
       encodeQwpQueryRequest({
         requestId: 9n,
@@ -1521,6 +1522,66 @@ describe("QWP egress codec", () => {
         "skipRows" | "maxRows"
       >;
       expect(windowed(0, unset)).toEqual(baseline);
+    });
+
+    it("encodes the service account after the row window", () => {
+      // UTF-8 after its length as a varint, behind max_rows; 0x200 makes the
+      // flags a two-byte varint.
+      expect(
+        afterBinds(
+          windowed(
+            QWP_QUERY_FLAG_SKIP_ROWS |
+              QWP_QUERY_FLAG_MAX_ROWS |
+              QWP_QUERY_FLAG_SERVICE_ACCOUNT,
+            { skipRows: 2, maxRows: 3, serviceAccount: "s\u00e9" },
+          ),
+        ),
+      ).toEqual([0xe0, 0x04, 2, 3, 3, 0x73, 0xc3, 0xa9]);
+      // "" names the account the connection opened as.
+      expect(
+        afterBinds(
+          windowed(QWP_QUERY_FLAG_SERVICE_ACCOUNT, { serviceAccount: "" }),
+        ),
+      ).toEqual([0x80, 0x04, 0x00]);
+    });
+
+    it("requires a service account exactly when its flag is set", () => {
+      // A flag without its account made the server read the end of the frame
+      // as the account; an account without its flag would silently not be
+      // sent, and the query would run as another account.
+      expect(() => windowed(QWP_QUERY_FLAG_SERVICE_ACCOUNT, {})).toThrow(
+        "QWP_QUERY_FLAG_SERVICE_ACCOUNT in queryFlags requires serviceAccount",
+      );
+      for (const queryFlags of [0, QWP_QUERY_FLAG_STATS]) {
+        expect(() => windowed(queryFlags, { serviceAccount: "" })).toThrow(
+          "serviceAccount requires QWP_QUERY_FLAG_SERVICE_ACCOUNT in queryFlags",
+        );
+      }
+      // Null is unset, as it is for the other optional fields.
+      const unset = { serviceAccount: null } as unknown as Pick<
+        QwpQueryRequest,
+        "serviceAccount"
+      >;
+      expect(windowed(0, unset)).toEqual(baseline);
+      expect(() => windowed(QWP_QUERY_FLAG_SERVICE_ACCOUNT, unset)).toThrow(
+        "QWP_QUERY_FLAG_SERVICE_ACCOUNT in queryFlags requires serviceAccount",
+      );
+      // A lone surrogate has no UTF-8 encoding: sent as U+FFFD, the name would
+      // be another account's.
+      for (const serviceAccount of ["a\uD800", "\uDC00b"]) {
+        expect(() =>
+          windowed(QWP_QUERY_FLAG_SERVICE_ACCOUNT, { serviceAccount }),
+        ).toThrow(
+          new TypeError(
+            "serviceAccount must not contain lone UTF-16 surrogates",
+          ),
+        );
+      }
+      expect(() =>
+        windowed(QWP_QUERY_FLAG_SERVICE_ACCOUNT, {
+          serviceAccount: 42 as unknown as string,
+        }),
+      ).toThrow(new TypeError("serviceAccount must be a string or null"));
     });
 
     it("range-checks row-window values and query flags", () => {
