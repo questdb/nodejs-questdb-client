@@ -15,10 +15,12 @@ import {
   QWP_QUERY_FLAG_SERVICE_ACCOUNT,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
+  QWP_QUERY_FLAG_VARIABLES,
   QWP_RESET_MASK_DICTIONARY,
   QWP_STATUS,
   QwpBindSetter,
   type QwpEgressMessage,
+  type QwpErrorSource,
   QwpExecDoneMessage,
   type QwpNegotiatedEgressCompression,
   QwpProtocolError,
@@ -32,6 +34,7 @@ import {
 import {
   validateQwpRowWindowBound,
   validateQwpServiceAccount,
+  validateQwpVariables,
 } from "./_core/egress";
 import { QwpAsyncQueue } from "./_internal/async-queue";
 import { sanitizeQwpDisplayText } from "./_internal/display-text";
@@ -285,6 +288,24 @@ export interface QwpEgressQueryOptions {
    * there without the name.
    */
   serviceAccount?: string | null;
+  /**
+   * Variables the query declares outside its SQL text, as the `variables`
+   * parameter of QuestDB's `/exec` does: the assignments of a DECLARE block
+   * without the DECLARE keyword, such as `@lo := 10, @sym := 'BTC-USD'`. The
+   * server reads them as a DECLARE block that opens a query, or an INSERT of a
+   * query's rows; other statements do not read them. A
+   * {@link QwpEgressQueryError} for an error in them carries `errorSource`
+   * `QWP_ERROR_SOURCE.VARIABLES`, and its `position`, with `errorPosition`,
+   * is the UTF-16 offset into this text rather than into `sql`. Null,
+   * undefined and "" declare none.
+   *
+   * The text must not hold a lone UTF-16 surrogate. Variables need a server
+   * that speaks QWP version 3 and advertises QUERY_FLAGS; any other would run
+   * the query without them, so it fails with
+   * {@link QwpEgressVariablesUnsupportedError} instead, as a row window does
+   * without QUERY_DETAILS.
+   */
+  variables?: string | null;
 }
 
 interface QwpValidatedEgressSessionOptions {
@@ -319,6 +340,8 @@ interface QwpReplayableQueryRequest {
    * A later call is newer than the account the query reports.
    */
   readonly serviceAccountEpoch: number;
+  /** Absent rather than empty when the query declares no variables. */
+  readonly variables?: string;
   readonly onFailoverReset?: QwpEgressQueryOptions["onFailoverReset"];
 }
 
@@ -345,6 +368,12 @@ const VERSION_3_QUERY_FLAGS_VERSION = 3;
  * would not run the query as the account.
  */
 const SERVICE_ACCOUNT_VERSION = 3;
+/**
+ * The first QWP version whose servers read the variables a query declares.
+ * Servers that speak only version 1 ignore QWP_QUERY_FLAG_VARIABLES, and would
+ * run the query without them.
+ */
+const VARIABLES_VERSION = 3;
 function validateOptionalTimeout(
   value: number | undefined,
   name: string,
@@ -454,6 +483,13 @@ function supportsServiceAccounts(serverInfo: QwpServerInfoMessage): boolean {
   );
 }
 
+function supportsVariables(serverInfo: QwpServerInfoMessage): boolean {
+  return (
+    (serverInfo.capabilities & QWP_EGRESS_CAPABILITY.QUERY_FLAGS) !== 0 &&
+    serverInfo.version >= VARIABLES_VERSION
+  );
+}
+
 function hasRowWindow(request: QwpReplayableQueryRequest): boolean {
   return request.skipRows !== undefined || request.maxRows !== undefined;
 }
@@ -493,6 +529,14 @@ export class QwpEgressQueryError extends Error {
      * assume fails, and reports "".
      */
     readonly serviceAccount?: string,
+    /**
+     * Where the error lies: `QWP_ERROR_SOURCE.VARIABLES` when it lies in the
+     * variables the query declared with `variables`, and `position` then
+     * indexes into their text rather than into the SQL, `QWP_ERROR_SOURCE.SQL`
+     * otherwise. Present when the query declared variables, unless the server
+     * rejected the request before reading it.
+     */
+    readonly errorSource?: QwpErrorSource,
   ) {
     super(message);
     this.name = "QwpEgressQueryError";
@@ -543,6 +587,25 @@ export class QwpEgressServiceAccountUnsupportedError extends Error {
       `QWP endpoint cannot run a query as a service account: it needs QWP version 3 and QUERY_FLAGS [requestId=${requestId}, serviceAccount=${sanitizeQwpDisplayText(serviceAccount)}]`,
     );
     this.name = "QwpEgressServiceAccountUnsupportedError";
+  }
+}
+
+/**
+ * The query declares variables, and the endpoint cannot read them: it speaks a
+ * QWP version below 3, or does not advertise QUERY_FLAGS. Such a server would
+ * run the query without them, so the query is not sent to it. Like
+ * {@link QwpEgressRowWindowUnsupportedError}, `query()` rejects at once if the
+ * currently bound endpoint cannot read them, and a query that failover would
+ * replay on such an endpoint fails through its `completion` and iteration
+ * instead. Declare them in the SQL text, with a DECLARE block that opens it,
+ * for such servers.
+ */
+export class QwpEgressVariablesUnsupportedError extends Error {
+  constructor(readonly requestId: bigint) {
+    super(
+      `QWP endpoint cannot read the variables a query declares: it needs QWP version 3 and QUERY_FLAGS [requestId=${requestId}]`,
+    );
+    this.name = "QwpEgressVariablesUnsupportedError";
   }
 }
 
@@ -1716,6 +1779,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       options.serviceAccount === undefined
         ? undefined
         : validateQwpServiceAccount(options.serviceAccount);
+    const variables = validateQwpVariables(options.variables);
     const start = this.beginQueryStart();
     try {
       await this.waitToStart(timeoutMs, deadline, start.abandoned);
@@ -1781,6 +1845,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
           ? this.currentServiceAccount
           : serviceAccountOption,
       serviceAccountEpoch: this.serviceAccountEpoch,
+      variables,
       onFailoverReset: options.onFailoverReset,
     };
     this.decoder.resetQuerySchema();
@@ -1790,8 +1855,9 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     let sending: Promise<void>;
     try {
       // Throws QwpEgressRowWindowUnsupportedError, before anything is sent,
-      // for a row window the endpoint does not support, and
+      // for a row window the endpoint does not support,
       // QwpEgressServiceAccountUnsupportedError for a service account it
+      // cannot read, and QwpEgressVariablesUnsupportedError for variables it
       // cannot read.
       sending = this.sendQueryRequest(
         this.encodeQueryRequest(request, this.currentServerInfo!),
@@ -2291,6 +2357,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
                   message.message,
                   message.position,
                   message.serviceAccount,
+                  message.errorSource,
                 ),
               );
               this.clearCancelDrain(message.requestId);
@@ -2456,8 +2523,10 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * run it as asked. A row window needs QUERY_DETAILS, and a server without it
    * would stream the whole result. A service account needs version 3 and
    * QUERY_FLAGS, and a server without them would not run the query as that
-   * account, unless every connection opens as it. A request still waiting for
-   * its first send is withdrawn the same way, before it leaves.
+   * account, unless every connection opens as it. Variables need version 3 and
+   * QUERY_FLAGS too, and a server without them would run the query without
+   * them. A request still waiting for its first send is withdrawn the same
+   * way, before it leaves.
    */
   private withdrawUnreplayable(
     query: QwpEgressQuery,
@@ -2476,6 +2545,11 @@ export class QwpEgressSession implements QwpEgressQueryControl {
         query.requestId,
         request.serviceAccount,
       );
+    } else if (
+      request.variables !== undefined &&
+      !supportsVariables(serverInfo)
+    ) {
+      error = new QwpEgressVariablesUnsupportedError(query.requestId);
     } else {
       return;
     }
@@ -2651,6 +2725,14 @@ export class QwpEgressSession implements QwpEgressQueryControl {
         request.serviceAccount,
       );
     }
+    if (request.variables !== undefined) {
+      // A server that cannot read them would run the query without them. A
+      // replay never gets here, see withdrawUnreplayable().
+      if (!supportsVariables(serverInfo)) {
+        throw new QwpEgressVariablesUnsupportedError(request.requestId);
+      }
+      queryFlags |= QWP_QUERY_FLAG_VARIABLES;
+    }
     const payload = encodeQwpQueryRequest({
       requestId: request.requestId,
       sql: request.sql,
@@ -2665,6 +2747,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
         (queryFlags & QWP_QUERY_FLAG_SERVICE_ACCOUNT) !== 0
           ? (request.serviceAccount ?? "")
           : undefined,
+      variables: request.variables,
     });
     this.responseQueryFlags = queryFlags;
     return payload;

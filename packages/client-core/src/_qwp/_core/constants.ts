@@ -173,8 +173,8 @@ export const QWP_QUERY_FLAG_RESET_DICTIONARY = 0x01;
 // effect only where SERVER_INFO advertises QWP_EGRESS_CAPABILITY.QUERY_DETAILS,
 // and DESIGNATED_TIMESTAMP and OMIT_BINARY_VALUES only on a server that speaks
 // QWP version 3: set those two only where SERVER_INFO also carries it.
-// SERVICE_ACCOUNT, the last, is not a query-details bit: it needs QUERY_FLAGS
-// and version 3.
+// SERVICE_ACCOUNT and VARIABLES, the last two, are not query-details bits: they
+// need QUERY_FLAGS and version 3.
 /**
  * `query_flags` bit: QUERY_ERROR carries the bare message, without the `[n]`
  * prefix of the baseline frame, and ends with `position:i32`, the UTF-16
@@ -242,6 +242,40 @@ export const QWP_QUERY_FLAG_OMIT_BINARY_VALUES = 0x100;
  * QUERY_FLAGS: older servers do not know it.
  */
 export const QWP_QUERY_FLAG_SERVICE_ACCOUNT = 0x200;
+/**
+ * `query_flags` bit: QUERY_REQUEST carries `variables` (UTF-8 after its length
+ * as a varint) after `service_account`: variables the query declares outside
+ * its SQL text, the assignments of a DECLARE block without the DECLARE
+ * keyword, such as `@lo := 10, @sym := 'BTC-USD'`, as the `variables`
+ * parameter of QuestDB's `/exec` carries them. The server reads them as a
+ * DECLARE block that opens a query, or an INSERT of a query's rows; other
+ * statements do not read them. QUERY_ERROR then ends with `error_source:u8`,
+ * after the trailers of the other flags: `QWP_ERROR_SOURCE.VARIABLES` when the
+ * error lies in the variables, and its `position` is then the UTF-16 offset
+ * into their text, `QWP_ERROR_SOURCE.SQL` otherwise. A QUERY_ERROR the server
+ * sends without having read the request's flags ends with its message
+ * instead. Set it only on a QWP version 3 connection to a server that
+ * advertises QUERY_FLAGS: older servers would run the query without the
+ * variables.
+ */
+export const QWP_QUERY_FLAG_VARIABLES = 0x400;
+/**
+ * Where the error of a QUERY_ERROR lies, as its `error_source` trailer of
+ * `QWP_QUERY_FLAG_VARIABLES` names it.
+ */
+export const QWP_ERROR_SOURCE = {
+  /** Outside the variables. Its position, if any, points into the SQL text. */
+  SQL: 0,
+  /**
+   * In the variables the query declared outside its SQL text. Its position, if
+   * any, is the UTF-16 offset into their text, as `/exec` reports such an
+   * error with `"errorSource":"variables"`.
+   */
+  VARIABLES: 1,
+} as const;
+
+export type QwpErrorSource =
+  (typeof QWP_ERROR_SOURCE)[keyof typeof QWP_ERROR_SOURCE];
 export const QWP_RESET_MASK_DICTIONARY = 0x01;
 
 export const QWP_SERVER_ROLE = {

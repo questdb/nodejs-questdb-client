@@ -4,6 +4,7 @@ import {
   QWP_EGRESS_CAPABILITY,
   QWP_EGRESS_MAX_VERSION,
   QWP_EGRESS_MESSAGE,
+  QWP_ERROR_SOURCE,
   QWP_MAX_COLUMNS_PER_TABLE,
   QWP_QUERY_FLAG_COUNT_ROWS,
   QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
@@ -12,6 +13,8 @@ import {
   QWP_QUERY_FLAG_SERVICE_ACCOUNT,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
+  QWP_QUERY_FLAG_VARIABLES,
+  QwpErrorSource,
 } from "./constants";
 import { decodeQwpFrameUpTo, QwpFrameHeader } from "./frame";
 import { QwpProtocolError } from "./errors";
@@ -53,6 +56,14 @@ export interface QwpQueryRequest {
    * `queryFlags`. Sent as it is: the server looks it up verbatim.
    */
   serviceAccount?: string;
+  /**
+   * `variables`, variables the query declares outside its SQL text: the
+   * assignments of a DECLARE block without the DECLARE keyword, such as
+   * `@lo := 10` (see `QWP_QUERY_FLAG_VARIABLES`). Required by, and only
+   * allowed with, `QWP_QUERY_FLAG_VARIABLES` in `queryFlags`. It must not
+   * hold a lone UTF-16 surrogate.
+   */
+  variables?: string;
 }
 
 /**
@@ -159,6 +170,14 @@ export interface QwpQueryErrorMessage extends QwpFrameHeader {
    * before it read the flags, which changes no account.
    */
   serviceAccount?: string;
+  /**
+   * Where the error lies: `QWP_ERROR_SOURCE.VARIABLES` when it lies in the
+   * variables the query declared outside its SQL text, and `position` is then
+   * the UTF-16 offset into their text, `QWP_ERROR_SOURCE.SQL` otherwise.
+   * Present when the query declared variables (`QWP_QUERY_FLAG_VARIABLES`),
+   * unless the server rejected the request before it read the flags.
+   */
+  errorSource?: QwpErrorSource;
 }
 
 export interface QwpExecDoneMessage extends QwpFrameHeader {
@@ -302,6 +321,35 @@ function serviceAccountField(
     : encodeUtf8(validateQwpServiceAccount(serviceAccount) ?? "");
 }
 
+/**
+ * The variables a request declares, which it must supply exactly when
+ * `QWP_QUERY_FLAG_VARIABLES` is set, as UTF-8.
+ */
+function variablesField(
+  queryFlags: bigint,
+  variables: string | undefined,
+): Uint8Array | undefined {
+  const flagged = hasQueryFlag(queryFlags, QWP_QUERY_FLAG_VARIABLES);
+  if (flagged && variables === undefined) {
+    throw new Error(
+      "QWP_QUERY_FLAG_VARIABLES in queryFlags requires variables",
+    );
+  }
+  if (!flagged && variables !== undefined) {
+    throw new Error(
+      "variables requires QWP_QUERY_FLAG_VARIABLES in queryFlags",
+    );
+  }
+  if (variables === undefined) return undefined;
+  if (typeof variables !== "string") {
+    throw new TypeError("variables must be a string");
+  }
+  if (LONE_SURROGATE.test(variables)) {
+    throw new TypeError("variables must not contain lone UTF-16 surrogates");
+  }
+  return encodeUtf8(variables);
+}
+
 /** Lone surrogates, which have no UTF-8 encoding to send. */
 const LONE_SURROGATE = /\p{Cs}/u;
 
@@ -327,6 +375,26 @@ export function validateQwpServiceAccount(
     );
   }
   return serviceAccount === "" ? null : serviceAccount;
+}
+
+/**
+ * Validates the variables a query declares outside its SQL text: a string
+ * without lone surrogates, which have no UTF-8 encoding, so the text sent
+ * would not be the one given. Returns it, or undefined for null, undefined
+ * and "", which declare none.
+ *
+ * @internal Shared with the query session. Not re-exported from the `_core`
+ * barrel.
+ */
+export function validateQwpVariables(variables: unknown): string | undefined {
+  if (variables === undefined || variables === null) return undefined;
+  if (typeof variables !== "string") {
+    throw new TypeError("variables must be a string or null");
+  }
+  if (LONE_SURROGATE.test(variables)) {
+    throw new TypeError("variables must not contain lone UTF-16 surrogates");
+  }
+  return variables === "" ? undefined : variables;
 }
 
 /** Encodes the unframed client-to-server QUERY_REQUEST payload. */
@@ -392,10 +460,15 @@ export function encodeQwpQueryRequest(request: QwpQueryRequest): Uint8Array {
     queryFlags,
     request.serviceAccount ?? undefined,
   );
+  const variables = variablesField(queryFlags, request.variables ?? undefined);
 
   const sql = encodeUtf8(request.sql);
   const writer = new QwpByteWriter(
-    32 + sql.length + bindPayload.length + (serviceAccount?.length ?? 0),
+    32 +
+      sql.length +
+      bindPayload.length +
+      (serviceAccount?.length ?? 0) +
+      (variables?.length ?? 0),
   );
   writer.writeUint8(QWP_EGRESS_MESSAGE.QUERY_REQUEST);
   writer.writeBigUint64(requestId(request.requestId));
@@ -411,6 +484,10 @@ export function encodeQwpQueryRequest(request: QwpQueryRequest): Uint8Array {
     if (serviceAccount !== undefined) {
       writeQwpVarint(writer, serviceAccount.length);
       writer.writeBytes(serviceAccount);
+    }
+    if (variables !== undefined) {
+      writeQwpVarint(writer, variables.length);
+      writer.writeBytes(variables);
     }
   }
   return writer.toUint8Array();
@@ -465,6 +542,21 @@ function readQueryStats(reader: QwpByteReader): QwpQueryStats {
 function readServiceAccount(reader: QwpByteReader): string {
   const length = readQwpVarintNumber(reader, "service account length");
   return reader.readUtf8(length, "service account");
+}
+
+/**
+ * Reads the `error_source:u8` trailer of `QWP_QUERY_FLAG_VARIABLES`. The
+ * request names no other source, so any other value answers nothing it asked.
+ */
+function readErrorSource(reader: QwpByteReader): QwpErrorSource {
+  const source = reader.readUint8("query error source");
+  if (
+    source !== QWP_ERROR_SOURCE.SQL &&
+    source !== QWP_ERROR_SOURCE.VARIABLES
+  ) {
+    throw new QwpProtocolError(`query error source ${source} is not 0 or 1`);
+  }
+  return source;
 }
 
 /**
@@ -644,6 +736,9 @@ function decodeEgressMessage(
           }
           if (hasQueryFlag(queryFlags, QWP_QUERY_FLAG_SERVICE_ACCOUNT)) {
             error.serviceAccount = readServiceAccount(reader);
+          }
+          if (hasQueryFlag(queryFlags, QWP_QUERY_FLAG_VARIABLES)) {
+            error.errorSource = readErrorSource(reader);
           }
         }
         reader.expectEnd("QUERY_ERROR");

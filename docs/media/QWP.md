@@ -1934,9 +1934,10 @@ The low-level `encodeQwpQueryRequest()` takes the raw flags
 (`QWP_QUERY_FLAG_ERROR_POSITION`, `QWP_QUERY_FLAG_STATS`,
 `QWP_QUERY_FLAG_COUNT_ROWS`, `QWP_QUERY_FLAG_SKIP_ROWS`,
 `QWP_QUERY_FLAG_MAX_ROWS`, `QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP`,
-`QWP_QUERY_FLAG_OMIT_BINARY_VALUES` and `QWP_QUERY_FLAG_SERVICE_ACCOUNT`)
-together with the `skipRows`, `maxRows` and `serviceAccount` values the
-row-window and service-account flags require, and
+`QWP_QUERY_FLAG_OMIT_BINARY_VALUES`, `QWP_QUERY_FLAG_SERVICE_ACCOUNT` and
+`QWP_QUERY_FLAG_VARIABLES`) together with the `skipRows`, `maxRows`,
+`serviceAccount` and `variables` values the row-window, service-account and
+variables flags require, and
 `decodeQwpEgressMessageWithQueryFlags(bytes, queryFlags)`
 reads the trailers those flags add to `RESULT_END`, `EXEC_DONE` and
 `QUERY_ERROR`. `QWP_QUERY_FLAG_OMIT_BINARY_VALUES` adds none: it empties the
@@ -1944,8 +1945,8 @@ BINARY values of `RESULT_BATCH`, whose layout stays the same. Unlike the
 session, these functions do not check what the server supports: set
 `QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP` and `QWP_QUERY_FLAG_OMIT_BINARY_VALUES`
 only when `SERVER_INFO` carries version 3 besides `QUERY_DETAILS`, and
-`QWP_QUERY_FLAG_SERVICE_ACCOUNT` only when it carries version 3 besides
-`QUERY_FLAGS`. A server that
+`QWP_QUERY_FLAG_SERVICE_ACCOUNT` and `QWP_QUERY_FLAG_VARIABLES` only when it
+carries version 3 besides `QUERY_FLAGS`. A server that
 advertises `QUERY_DETAILS` but speaks only version 1 ignores both, so its
 `RESULT_END` lacks the `designated_timestamp` trailer the decoder reads, and its
 version 1 `SERVER_INFO` looks like that of a newer server asked for version 1.
@@ -2009,6 +2010,53 @@ const report = await session.query(sql, { serviceAccount: "reporting" });
   such a server runs the query as that account anyway, so a session that read
   it from a newer server sends its queries there, and failover replays them,
   without naming it.
+
+### Variables
+
+A query can declare variables outside its SQL text, as the `variables`
+parameter of QuestDB's `/exec` does: the assignments of a DECLARE block without
+the DECLARE keyword. The server reads them as a DECLARE block that opens the
+query, so an application can keep the values apart from the SQL it runs, and
+learn whether an error lies in them.
+
+```typescript
+import { QWP_ERROR_SOURCE, QwpEgressQueryError } from "@questdb/browser-client";
+
+const variables = "@lo := dateadd('h', -1, now()), @sym := 'BTC-USD'";
+try {
+  const query = await session.query(
+    "SELECT * FROM trades WHERE symbol = @sym AND timestamp > @lo",
+    { variables, errorPosition: true },
+  );
+  for await (const batch of query) render(batch);
+} catch (error) {
+  if (
+    error instanceof QwpEgressQueryError &&
+    error.errorSource === QWP_ERROR_SOURCE.VARIABLES
+  ) {
+    highlight(variables, error.position, error.message);
+  }
+  throw error;
+}
+```
+
+- The server reads the variables for a query and for an INSERT of a query's
+  rows. Other statements, an INSERT of values among them, do not read them, as
+  over `/exec`. A DECLARE block of the query's own follows them, and can read
+  them.
+- A `QwpEgressQueryError` of a query that declares variables carries
+  `errorSource`: `QWP_ERROR_SOURCE.VARIABLES` when the error lies in them, and
+  `position`, with `errorPosition`, is then the UTF-16 offset into the
+  variables' text rather than into the SQL, as `/exec` reports it with
+  `"errorSource":"variables"`. Otherwise it is `QWP_ERROR_SOURCE.SQL`.
+- Null, undefined and `""` declare none. The text must not hold a lone UTF-16
+  surrogate.
+- This needs a server that speaks QWP version 3 and advertises `QUERY_FLAGS`.
+  Any other would run the query without the variables, so the query rejects
+  with `QwpEgressVariablesUnsupportedError` before anything is sent, and
+  failover fails a query whose replay would reach such an endpoint, as it does
+  for a row window. Declare the variables in the SQL text, with a DECLARE block
+  that opens it, for such servers.
 
 ## Combined pooled client
 
@@ -2342,6 +2390,7 @@ The public error classes preserve enough context for policy decisions:
 | `QwpEgressQueryCancelTimeoutError`        | A cancelled query did not produce a terminal server response before the drain deadline                      |
 | `QwpEgressRowWindowUnsupportedError`      | A query asked an endpoint without the `QUERY_DETAILS` capability for a row window (`skipRows`, `maxRows`)   |
 | `QwpEgressServiceAccountUnsupportedError` | A query that runs as a service account reached an endpoint that cannot run it as one                        |
+| `QwpEgressVariablesUnsupportedError`      | A query that declares variables reached an endpoint that cannot read them                                   |
 
 Always close senders and sessions in `finally`. For a standalone sender, publication
 plus ACK draining is bounded by `closeFlushTimeoutMs`; the subsequent WebSocket closing

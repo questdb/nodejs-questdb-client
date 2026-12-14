@@ -45,6 +45,7 @@ import {
   QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
   QWP_QUERY_FLAG_SERVICE_ACCOUNT,
+  QWP_QUERY_FLAG_VARIABLES,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
   QWP_HEADER_SIZE,
@@ -63,6 +64,7 @@ import {
   QwpEgressQueryError,
   QwpEgressRowWindowUnsupportedError,
   QwpEgressServiceAccountUnsupportedError,
+  QwpEgressVariablesUnsupportedError,
   QwpEgressSessionClosedError,
   QWP_INGRESS_PROGRESS_KIND,
   QwpIngressAckAbandonedError,
@@ -9081,6 +9083,93 @@ describe("QWP egress reconnect and replay", () => {
             encodeQwpQueryRequest({
               requestId: next.requestId,
               sql: "select 3",
+            }),
+          ]);
+          second.receive(resultEnd(next.requestId));
+          await next.completion;
+          await session.close();
+        },
+      );
+    });
+
+    describe("variables", () => {
+      const v3 = QWP_EGRESS_MAX_VERSION;
+      const FLAGS = QWP_EGRESS_CAPABILITY.QUERY_FLAGS;
+      const VARIABLES = "@lo := 10";
+
+      /** The request of a query that declares VARIABLES, as the user. */
+      function declaring(requestId: bigint, sql: string): Uint8Array {
+        return encodeQwpQueryRequest({
+          requestId,
+          sql,
+          queryFlags: QWP_QUERY_FLAG_SERVICE_ACCOUNT | QWP_QUERY_FLAG_VARIABLES,
+          serviceAccount: "",
+          variables: VARIABLES,
+        });
+      }
+
+      it("replays the variables on the endpoint it fails over to", async () => {
+        const resets: bigint[] = [];
+        const { session, connections } = await failoverSession(
+          [FLAGS, FLAGS],
+          (requestId) => resets.push(requestId),
+          [v3, v3],
+        );
+        const [first, second] = connections as VersionedFakeConnection[];
+        const query = await session.query("select @lo", {
+          variables: VARIABLES,
+        });
+        expect(first.sent[0]).toEqual(declaring(query.requestId, "select @lo"));
+        first.drop();
+        await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+        expect(second.sent[0]).toEqual(first.sent[0]);
+        expect(resets).toEqual([query.requestId]);
+        second.serviceAccountReport = "";
+        second.receive(resultEnd(query.requestId));
+        await expect(query.completion).resolves.toMatchObject({
+          kind: "result-end",
+        });
+        await session.close();
+      });
+
+      it.each([
+        ["a version 1 endpoint", [FLAGS, FLAGS], [v3, QWP_VERSION]],
+        ["an endpoint without QUERY_FLAGS", [FLAGS, 0], [v3, v3]],
+      ] as const)(
+        "fails a query that declares variables rather than replay it on %s",
+        async (_endpoint, capabilities, versions) => {
+          // The replacement would run the query without them.
+          const resets: bigint[] = [];
+          const {
+            session,
+            connections: [first, second],
+          } = await failoverSession(
+            [...capabilities],
+            (requestId) => resets.push(requestId),
+            [...versions],
+          );
+          const query = await session.query("select @lo", {
+            variables: VARIABLES,
+          });
+          expect(first.sent).toEqual([
+            declaring(query.requestId, "select @lo"),
+          ]);
+
+          first.drop();
+          const error = await query.completion.catch(
+            (caught: unknown) => caught,
+          );
+          expect(error).toBeInstanceOf(QwpEgressVariablesUnsupportedError);
+          expect(error).toMatchObject({ requestId: query.requestId });
+          expect(resets).toEqual([]);
+
+          // A query that declares none runs there.
+          const next = await session.query("select 1");
+          await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+          expect(second.sent).toEqual([
+            encodeQwpQueryRequest({
+              requestId: next.requestId,
+              sql: "select 1",
             }),
           ]);
           second.receive(resultEnd(next.requestId));

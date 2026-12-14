@@ -33,6 +33,8 @@ import {
   QWP_QUERY_FLAG_SERVICE_ACCOUNT,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
+  QWP_QUERY_FLAG_VARIABLES,
+  QWP_ERROR_SOURCE,
   QWP_RESET_MASK_DICTIONARY,
   QWP_STATUS,
   QWP_VERSION,
@@ -48,6 +50,7 @@ import {
   QwpEgressServiceAccountUnsupportedError,
   QwpEgressSession,
   QwpEgressSessionClosedError,
+  QwpEgressVariablesUnsupportedError,
   QwpProtocolError,
   QwpResultBatchDecoder,
   QwpTableBuffer,
@@ -5908,6 +5911,168 @@ describe("QwpEgressSession query details", () => {
         const { connection, session } = await openSession();
         const query = await session.query("select 1");
         connection.receiveAsIs(execDone(query.requestId, 1n, trailer));
+        await expect(query.completion).rejects.toBeInstanceOf(QwpProtocolError);
+        await session.close();
+      }
+    });
+  });
+
+  describe("variables", () => {
+    // 2-, 3- and 4-byte UTF-8 characters
+    const VARIABLES = "@lo := 10, @sym := 's\u00e9\u20ac\uD834\uDD1E'";
+
+    /**
+     * The bytes a request carries after its bind section when it declares
+     * `variables` and sets no other flag but the service account's.
+     */
+    function declaring(variables: string): number[] {
+      const bytes = Array.from(new TextEncoder().encode(variables));
+      expect(bytes.length).toBeLessThan(0x80);
+      // 0x600 as a varint, the user's empty account, then the variables
+      return [0x80, 0x0c, 0x00, bytes.length, ...bytes];
+    }
+
+    /**
+     * A QUERY_ERROR that ends with the trailers a request that declares
+     * variables gets: the position when asked for, the user's account, and
+     * where the error lies.
+     */
+    function errorIn(
+      requestId: bigint,
+      source: number,
+      position?: number,
+    ): Uint8Array {
+      return withTrailer(
+        queryError(
+          requestId,
+          "unexpected token [,]",
+          QWP_STATUS.PARSE_ERROR,
+          position,
+          "",
+        ),
+        (writer) => writer.writeUint8(source),
+      );
+    }
+
+    it("declares the variables after the service account, and none for no text", async () => {
+      const { connection, session } = await openSession();
+      const declared = await session.query("select @lo", {
+        variables: VARIABLES,
+      });
+      expect(
+        requestTail(connection.sent.at(-1)!, declared.requestId, "select @lo"),
+      ).toEqual(declaring(VARIABLES));
+      connection.receive(execDone(declared.requestId));
+      await declared.completion;
+
+      for (const variables of [undefined, null, ""]) {
+        const none = await session.query("select 1", { variables });
+        expect(
+          requestTail(connection.sent.at(-1)!, none.requestId, "select 1"),
+          String(variables),
+        ).toEqual([0x80, 0x04, 0x00]);
+        connection.receive(execDone(none.requestId));
+        await none.completion;
+      }
+      await session.close();
+    });
+
+    it("validates the variables before anything is sent", async () => {
+      const { connection, session } = await openSession();
+      for (const bad of [42, {}, "@a := 'x\uD800'", "\uDC00"]) {
+        await expect(
+          session.query("select 1", { variables: bad as string }),
+        ).rejects.toThrow(TypeError);
+      }
+      expect(connection.sent).toEqual([]);
+      await session.close();
+    });
+
+    it("refuses variables a server cannot read before sending anything", async () => {
+      // A version 1 connection, or one without QUERY_FLAGS, would run the
+      // query without them.
+      for (const [capabilities, version] of [
+        [DETAILS, QWP_VERSION],
+        [QWP_EGRESS_CAPABILITY.QUERY_DETAILS, QWP_EGRESS_MAX_VERSION],
+      ] as const) {
+        const { connection, session } = await openSession(
+          capabilities,
+          version,
+        );
+        const refused = await session
+          .query("select @lo", { variables: VARIABLES })
+          .catch((caught: unknown) => caught);
+        expect(refused).toBeInstanceOf(QwpEgressVariablesUnsupportedError);
+        expect(refused).toMatchObject({
+          name: "QwpEgressVariablesUnsupportedError",
+          message: expect.stringContaining("QWP version 3 and QUERY_FLAGS"),
+        });
+        expect(connection.sent).toEqual([]);
+
+        // a query that declares none runs there, without the flag
+        const query = await session.query("select 1", { variables: "" });
+        expect(
+          requestTail(connection.sent.at(-1)!, query.requestId, "select 1"),
+        ).toEqual([]);
+        connection.receive(execDone(query.requestId));
+        await query.completion;
+        await session.close();
+      }
+    });
+
+    it("reports where an error lies", async () => {
+      const { connection, session } = await openSession();
+      for (const source of [QWP_ERROR_SOURCE.VARIABLES, QWP_ERROR_SOURCE.SQL]) {
+        for (const errorPosition of [true, false]) {
+          const query = await session.query("select @lo", {
+            variables: VARIABLES,
+            errorPosition,
+          });
+          connection.receiveAsIs(
+            errorIn(query.requestId, source, errorPosition ? 7 : undefined),
+          );
+          const error = await query.completion.catch(
+            (caught: unknown) => caught,
+          );
+          expect(error).toBeInstanceOf(QwpEgressQueryError);
+          expect(error).toMatchObject({
+            status: QWP_STATUS.PARSE_ERROR,
+            message: "unexpected token [,]",
+            serviceAccount: "",
+            errorSource: source,
+          });
+          if (errorPosition) expect(error).toHaveProperty("position", 7);
+          else expect(error).not.toHaveProperty("position", 7);
+        }
+      }
+      // An error of a query that declares none carries no source.
+      const plain = await session.query("select 1", { errorPosition: true });
+      connection.receive(
+        queryError(plain.requestId, "boom", QWP_STATUS.PARSE_ERROR, 7),
+      );
+      const error = await plain.completion.catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(QwpEgressQueryError);
+      expect((error as QwpEgressQueryError).errorSource).toBeUndefined();
+      await session.close();
+    });
+
+    it("fails a session whose QUERY_ERROR lacks where the error lies, or names no source", async () => {
+      for (const trailer of [
+        undefined,
+        (writer: QwpByteWriter) => void writer.writeUint8(2),
+      ]) {
+        const { connection, session } = await openSession();
+        const query = await session.query("select @lo", {
+          variables: VARIABLES,
+        });
+        const frame = queryError(
+          query.requestId,
+          "boom",
+          QWP_STATUS.PARSE_ERROR,
+          undefined,
+          "",
+        );
+        connection.receiveAsIs(trailer ? withTrailer(frame, trailer) : frame);
         await expect(query.completion).rejects.toBeInstanceOf(QwpProtocolError);
         await session.close();
       }

@@ -42,6 +42,8 @@ import {
   QWP_QUERY_FLAG_SERVICE_ACCOUNT,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
+  QWP_QUERY_FLAG_VARIABLES,
+  QWP_ERROR_SOURCE,
   QWP_STATUS,
   QwpByteReader,
   QwpByteWriter,
@@ -76,6 +78,13 @@ import { readQwpVarintSmall } from "../../packages/client-core/src/_qwp/_core/va
 
 function dataView(bytes: Uint8Array): DataView {
   return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/** Writes `value` as UTF-8 after its length as a varint. */
+function writeString(writer: QwpByteWriter, value: string): void {
+  const bytes = new TextEncoder().encode(value);
+  writeQwpVarint(writer, bytes.length);
+  writer.writeBytes(bytes);
 }
 
 function writeU16String(writer: QwpByteWriter, value: string): void {
@@ -1365,7 +1374,10 @@ describe("QWP egress codec", () => {
     const baseline = encodeQwpQueryRequest({ requestId: 9n, sql: "select 42" });
     const windowed = (
       queryFlags: number | bigint,
-      window: Pick<QwpQueryRequest, "skipRows" | "maxRows" | "serviceAccount">,
+      window: Pick<
+        QwpQueryRequest,
+        "skipRows" | "maxRows" | "serviceAccount" | "variables"
+      >,
     ): Uint8Array =>
       encodeQwpQueryRequest({
         requestId: 9n,
@@ -1582,6 +1594,74 @@ describe("QWP egress codec", () => {
           serviceAccount: 42 as unknown as string,
         }),
       ).toThrow(new TypeError("serviceAccount must be a string or null"));
+    });
+
+    it("encodes the variables after the service account", () => {
+      // UTF-8 after its length as a varint, behind service_account; 0x400 makes
+      // the flags a two-byte varint.
+      const variables = "@a := '\u00e9'";
+      const utf8 = Array.from(new TextEncoder().encode(variables));
+      expect(
+        afterBinds(
+          windowed(QWP_QUERY_FLAG_SERVICE_ACCOUNT | QWP_QUERY_FLAG_VARIABLES, {
+            serviceAccount: "",
+            variables,
+          }),
+        ),
+      ).toEqual([0x80, 0x0c, 0x00, utf8.length, ...utf8]);
+      expect(
+        afterBinds(
+          windowed(
+            QWP_QUERY_FLAG_SKIP_ROWS |
+              QWP_QUERY_FLAG_MAX_ROWS |
+              QWP_QUERY_FLAG_VARIABLES,
+            { skipRows: 2, maxRows: 3, variables },
+          ),
+        ),
+      ).toEqual([0xe0, 0x08, 2, 3, utf8.length, ...utf8]);
+      // "" declares none, and the server reads it as such.
+      expect(
+        afterBinds(windowed(QWP_QUERY_FLAG_VARIABLES, { variables: "" })),
+      ).toEqual([0x80, 0x08, 0x00]);
+    });
+
+    it("requires variables exactly when their flag is set", () => {
+      // A flag without its text made the server read the end of the frame as
+      // the variables; text without its flag would silently not be sent, and
+      // the query would run without it.
+      expect(() => windowed(QWP_QUERY_FLAG_VARIABLES, {})).toThrow(
+        "QWP_QUERY_FLAG_VARIABLES in queryFlags requires variables",
+      );
+      expect(() => windowed(0, { variables: "@a := 1" })).toThrow(
+        "variables requires QWP_QUERY_FLAG_VARIABLES in queryFlags",
+      );
+      expect(() =>
+        windowed(QWP_QUERY_FLAG_SERVICE_ACCOUNT, {
+          serviceAccount: "",
+          variables: "@a := 1",
+        }),
+      ).toThrow("variables requires QWP_QUERY_FLAG_VARIABLES in queryFlags");
+      // Null is unset, as it is for the other optional fields.
+      const unset = { variables: null } as unknown as Pick<
+        QwpQueryRequest,
+        "variables"
+      >;
+      expect(windowed(0, unset)).toEqual(baseline);
+      expect(() => windowed(QWP_QUERY_FLAG_VARIABLES, unset)).toThrow(
+        "QWP_QUERY_FLAG_VARIABLES in queryFlags requires variables",
+      );
+      // A lone surrogate has no UTF-8 encoding: sent as U+FFFD, the text would
+      // declare another value.
+      for (const variables of ["@a := 'x\uD800'", "\uDC00"]) {
+        expect(() => windowed(QWP_QUERY_FLAG_VARIABLES, { variables })).toThrow(
+          new TypeError("variables must not contain lone UTF-16 surrogates"),
+        );
+      }
+      expect(() =>
+        windowed(QWP_QUERY_FLAG_VARIABLES, {
+          variables: 42 as unknown as string,
+        }),
+      ).toThrow(new TypeError("variables must be a string"));
     });
 
     it("range-checks row-window values and query flags", () => {
@@ -1873,6 +1953,67 @@ describe("QWP egress codec", () => {
         message: "table does not exist [table=t]",
       });
       expect(baselineFrame).not.toHaveProperty("position");
+    });
+
+    it("decodes where a QUERY_ERROR lies, which a baseline frame omits", () => {
+      // The last trailer, after the position and the service account.
+      for (const source of [QWP_ERROR_SOURCE.SQL, QWP_ERROR_SOURCE.VARIABLES]) {
+        expect(
+          decodeQwpEgressMessageWithQueryFlags(
+            queryError((writer) => writer.writeUint8(source)),
+            QWP_QUERY_FLAG_VARIABLES,
+          ),
+        ).toMatchObject({ kind: "query-error", errorSource: source });
+        const all = decodeQwpEgressMessageWithQueryFlags(
+          queryError((writer) => {
+            writer.writeInt32(4);
+            writeString(writer, "sa");
+            writer.writeUint8(source);
+          }),
+          QWP_QUERY_FLAG_ERROR_POSITION |
+            QWP_QUERY_FLAG_SERVICE_ACCOUNT |
+            QWP_QUERY_FLAG_VARIABLES,
+        );
+        expect(all).toMatchObject({
+          position: 4,
+          serviceAccount: "sa",
+          errorSource: source,
+        });
+      }
+      // A request the server rejects before reading its flags gets the
+      // baseline frame, which says nothing about where the error lies.
+      const baselineFrame = decodeQwpEgressMessageWithQueryFlags(
+        queryError(),
+        QWP_QUERY_FLAG_VARIABLES | QWP_QUERY_FLAG_SERVICE_ACCOUNT,
+      );
+      expect(baselineFrame).not.toHaveProperty("errorSource");
+      // The request names no other source.
+      for (const source of [2, 0x7f, 0xff]) {
+        expect(() =>
+          decodeQwpEgressMessageWithQueryFlags(
+            queryError((writer) => writer.writeUint8(source)),
+            QWP_QUERY_FLAG_VARIABLES,
+          ),
+        ).toThrow(
+          new QwpProtocolError(`query error source ${source} is not 0 or 1`),
+        );
+      }
+      // Missing after the service account, or sent unasked.
+      expect(() =>
+        decodeQwpEgressMessageWithQueryFlags(
+          queryError((writer) => writeString(writer, "sa")),
+          QWP_QUERY_FLAG_SERVICE_ACCOUNT | QWP_QUERY_FLAG_VARIABLES,
+        ),
+      ).toThrow(/truncated QWP payload while reading query error source/);
+      expect(() =>
+        decodeQwpEgressMessageWithQueryFlags(
+          queryError((writer) => {
+            writeString(writer, "sa");
+            writer.writeUint8(QWP_ERROR_SOURCE.VARIABLES);
+          }),
+          QWP_QUERY_FLAG_SERVICE_ACCOUNT,
+        ),
+      ).toThrow(/QUERY_ERROR has 1 unexpected trailing byte/);
     });
 
     it("rejects trailers the request did not ask for, or cut short", () => {

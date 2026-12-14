@@ -47,6 +47,8 @@ import {
   connectQwpNodeSender,
   connectQwpNodeUdpSender,
   parseQwpNodeClientConfig,
+  QWP_ERROR_SOURCE,
+  QWP_QUERY_FLAG_VARIABLES,
   QwpOwnedByMismatchError,
   QwpUpgradeError,
   retryQwpNodeOrphanSlot,
@@ -70,7 +72,9 @@ import type {
   QwpEgressQueryError,
   QwpEgressRowWindowUnsupportedError,
   QwpEgressServiceAccountUnsupportedError,
+  QwpEgressVariablesUnsupportedError,
   QwpEgressViewQuery,
+  QwpErrorSource,
   QwpQueryCompletion,
   QwpQueryStats,
   QwpSenderError,
@@ -249,6 +253,25 @@ function serviceAccountContract(
   void errorReported;
   void refusedAccount;
   void refusedRequestId;
+}
+
+// The variables a query declares outside its SQL text, where an error the
+// server reports lies, and what a server that cannot read them reports.
+function variablesContract(
+  error: QwpEgressQueryError,
+  unsupported: QwpEgressVariablesUnsupportedError,
+): void {
+  const declared: QwpEgressQueryOptions = { variables: "@lo := 10" };
+  const none: QwpEgressQueryOptions = { variables: null };
+  const source: QwpErrorSource | undefined = error.errorSource;
+  const inVariables: boolean = source === QWP_ERROR_SOURCE.VARIABLES;
+  const refusedRequestId: bigint = unsupported.requestId;
+  const flag: number = QWP_QUERY_FLAG_VARIABLES;
+  void declared;
+  void none;
+  void inVariables;
+  void refusedRequestId;
+  void flag;
 }
 
 // The query session's own options travel in each runtime's egress options.
@@ -734,6 +757,7 @@ void nodeStoreAndForwardContract;
 void queryOptionsContract;
 void queryDetailsContract;
 void serviceAccountContract;
+void variablesContract;
 void egressSessionOptionsContract;
 void fixedConnectionIngressContract;
 void fixedConnectionEgressContract;

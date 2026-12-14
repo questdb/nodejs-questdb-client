@@ -25,6 +25,7 @@ export {
   QwpEgressServiceAccountUnsupportedError,
   QwpEgressSession,
   QwpEgressSessionClosedError,
+  QwpEgressVariablesUnsupportedError,
 } from "../_qwp/egress-session";
 export type {
   QwpEgressMetrics,
