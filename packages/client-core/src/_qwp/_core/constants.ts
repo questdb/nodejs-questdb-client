@@ -169,9 +169,12 @@ export const QWP_QUERY_FLAG_RESET_DICTIONARY = 0x01;
 // advertises capability 0x00000008. A flag that carries a field appends it
 // after `query_flags` in ascending order of the flag bits, so `timeout_ms`
 // goes ahead of `skip_rows` and `max_rows`.
-// The query-details bits below take effect only where SERVER_INFO advertises
-// QWP_EGRESS_CAPABILITY.QUERY_DETAILS, and the last two only on a server that
-// speaks QWP version 3: set those only where SERVER_INFO also carries it.
+// The query-details bits below, ERROR_POSITION to OMIT_BINARY_VALUES, take
+// effect only where SERVER_INFO advertises QWP_EGRESS_CAPABILITY.QUERY_DETAILS,
+// and DESIGNATED_TIMESTAMP and OMIT_BINARY_VALUES only on a server that speaks
+// QWP version 3: set those two only where SERVER_INFO also carries it.
+// SERVICE_ACCOUNT, the last, is not a query-details bit: it needs QUERY_FLAGS
+// and version 3.
 /**
  * `query_flags` bit: QUERY_ERROR carries the bare message, without the `[n]`
  * prefix of the baseline frame, and ends with `position:i32`, the UTF-16
