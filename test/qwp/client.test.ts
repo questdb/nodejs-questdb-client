@@ -1515,6 +1515,68 @@ describe("QWP pooled client", () => {
     await client.close();
   });
 
+  it("keeps an account a lease sets while its query runs", async () => {
+    // The running query reports the account it ran as, the user's; the
+    // account the lease set meanwhile is the newer choice.
+    const connection = new Version3FakeConnection("query-0");
+    const client = new QwpClient(
+      {
+        createSender: async () => {
+          throw new Error("sender factory should not run");
+        },
+        createQuerySession: async () => {
+          const session = createQwpEgressSession(connection);
+          connection.receive(
+            serverInfo("node-0", {
+              capabilities: QWP_EGRESS_CAPABILITY.QUERY_FLAGS,
+            }),
+          );
+          await session.ready;
+          return session;
+        },
+      },
+      {
+        senderPoolMin: 0,
+        senderPoolMax: 1,
+        queryPoolMin: 0,
+        queryPoolMax: 1,
+        acquireTimeoutMs: 500,
+      },
+    );
+    const resultEnd = (requestId: bigint, serviceAccount: string) =>
+      reportingServiceAccount(
+        new QwpByteWriter()
+          .writeUint8(QWP_EGRESS_MESSAGE.RESULT_END)
+          .writeBigUint64(requestId)
+          .writeUint8(0) // final sequence
+          .writeUint8(0), // total rows
+        serviceAccount,
+      );
+
+    const lease = await client.borrowQuery();
+    const running = await lease.query("select * from long_running()");
+    lease.setServiceAccount("reporting");
+    connection.receive(resultEnd(running.requestId, ""));
+    await expect(running.completion).resolves.toMatchObject({
+      serviceAccount: "",
+    });
+    expect(lease.serviceAccount).toBe("reporting");
+
+    const next = await lease.query("select 1");
+    expect(connection.sent[1]).toEqual(
+      encodeQwpQueryRequest({
+        requestId: next.requestId,
+        sql: "select 1",
+        queryFlags: QWP_QUERY_FLAG_SERVICE_ACCOUNT,
+        serviceAccount: "reporting",
+      }),
+    );
+    connection.receive(resultEnd(next.requestId, "reporting"));
+    await next.completion;
+    await lease.close();
+    await client.close();
+  });
+
   it("rejects a query that has not started when its lease is returned", async () => {
     const connections: FakeConnection[] = [];
     let queryCreations = 0;

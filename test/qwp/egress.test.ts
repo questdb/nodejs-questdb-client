@@ -5642,6 +5642,95 @@ describe("QwpEgressSession query details", () => {
       await session.close();
     });
 
+    it("keeps an account set while a query runs", async () => {
+      // A running query reports the account it ran as. An account set after
+      // it started is the newer choice: the report must not undo it, or the
+      // next query runs as an account the application switched away from.
+      const { connection, session } = await openSession();
+      const ends: [string, (requestId: bigint) => Uint8Array][] = [
+        ["result-end", (requestId) => resultEnd(requestId, 0n)],
+        ["exec-done", (requestId) => execDone(requestId)],
+        ["query-error", (requestId) => queryError(requestId, "boom")],
+      ];
+      for (const [kind, end] of ends) {
+        // to a service account while the query runs as the user
+        session.setServiceAccount(null);
+        connection.serviceAccountReport = "";
+        const toAccount = await session.query("select 1");
+        session.setServiceAccount("sa");
+        connection.receive(end(toAccount.requestId));
+        const reported = await toAccount.completion.catch(
+          (caught: unknown) => caught,
+        );
+        expect(reported, kind).toMatchObject({ serviceAccount: "" });
+        expect(session.serviceAccount, kind).toBe("sa");
+        connection.serviceAccountReport = "sa";
+        expect((await run(connection, session, "select 2")).tail).toEqual(
+          namingAccount("sa"),
+        );
+
+        // and back to the user while the query runs as "writer"
+        session.setServiceAccount("writer");
+        connection.serviceAccountReport = "writer";
+        const toUser = await session.query("insert into t values (1)");
+        session.setServiceAccount(null);
+        connection.receive(end(toUser.requestId));
+        await toUser.completion.catch(() => undefined);
+        expect(session.serviceAccount, kind).toBeNull();
+        connection.serviceAccountReport = "";
+        expect((await run(connection, session, "select 3")).tail).toEqual(
+          namingAccount(""),
+        );
+      }
+      await session.close();
+    });
+
+    it("takes the account a query reports before the query settles", async () => {
+      // The first reaction to a completion already reads the account the
+      // query reported: here a revoked grant, which leaves the user.
+      const { connection, session } = await openSession();
+      const ends: [string, (requestId: bigint) => Uint8Array][] = [
+        ["result-end", (requestId) => resultEnd(requestId, 0n)],
+        ["exec-done", (requestId) => execDone(requestId)],
+        [
+          "query-error",
+          (requestId) =>
+            queryError(requestId, "revoked", QWP_STATUS.SECURITY_ERROR),
+        ],
+      ];
+      for (const [kind, end] of ends) {
+        session.setServiceAccount("sa");
+        const query = await session.query("select 1");
+        let seen: string | null | undefined;
+        const read = () => {
+          seen = session.serviceAccount;
+        };
+        const settled = query.completion.then(read, read);
+        connection.receive(end(query.requestId));
+        await settled;
+        expect(seen, kind).toBeNull();
+      }
+      await session.close();
+    });
+
+    it("names the account set while a query waits to start", async () => {
+      // The account is taken when the query starts, not when query() is
+      // called: here once SERVER_INFO has arrived.
+      const connection = new VersionedFakeConnection(QWP_EGRESS_MAX_VERSION);
+      const session = createQwpEgressSession(connection);
+      const starting = session.query("select 1");
+      session.setServiceAccount("sa");
+      connection.receive(serverInfo(DETAILS));
+      const query = await starting;
+      expect(
+        requestTail(connection.sent[0], query.requestId, "select 1"),
+      ).toEqual(namingAccount("sa"));
+      connection.serviceAccountReport = "sa";
+      connection.receive(execDone(query.requestId));
+      await query.completion;
+      await session.close();
+    });
+
     it("keeps the account when the server reports none", async () => {
       // The baseline QUERY_ERROR of a request the server did not read changed
       // no account.

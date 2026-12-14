@@ -1963,7 +1963,7 @@ const assume = await session.query("assume service account analytics");
 await assume.completion;
 console.info(session.serviceAccount); // "analytics"
 
-// The same without SQL; null runs the session as the user again.
+// The same without SQL; null returns to the account the connection opened as.
 session.setServiceAccount("analytics");
 
 // One query as another account, which the session then runs as.
@@ -1974,11 +1974,17 @@ const report = await session.query(sql, { serviceAccount: "reporting" });
   checks with each that the user may still assume it, as `/exec` checks the
   `qdbServiceAccount` cookie of every request. When the user may not, because
   the grant was revoked or the account was dropped or disabled, that query
-  fails with a `QwpEgressQueryError`, and the session runs as the user again.
+  fails with a `QwpEgressQueryError`, and the session runs as the account the
+  connection opened as again: the user, or the service account of a browser's
+  `sessionBootstrap` cookie (see below). If the refused account is the one the
+  connection opened as, each later query that names no account is refused
+  too, as it asks for that account again.
 - The server reports the account the connection runs as with the last frame of
   each query, before its `completion` settles: `session.serviceAccount` reads
   it, and a completion and a `QwpEgressQueryError` carry it as
-  `serviceAccount`, where "" stands for the user.
+  `serviceAccount`, where "" stands for the user. A `setServiceAccount()` call
+  made while a query runs is the newer choice: the account that query reports
+  does not replace it, and the next query names the account set.
 - Null, for `setServiceAccount()` and for the `serviceAccount` query option,
   means the account the connection opened as. That is the user, unless a
   browser's `sessionBootstrap.serviceAccount` assumed a service account: its
@@ -1993,9 +1999,11 @@ const report = await session.query(sql, { serviceAccount: "reporting" });
 - This needs a server that speaks QWP version 3 and advertises `QUERY_FLAGS`.
   On a connection to an older server, `ASSUME SERVICE ACCOUNT` lasts as long as
   the connection, and the session does not see it. A query that runs as a
-  service account rejects there with `QwpEgressServiceAccountUnsupportedError`
-  before anything is sent, rather than run as another account, and failover
-  treats it as it treats a row window: a query that would be replayed on such
+  service account, the session's or the one its `serviceAccount` option names,
+  rejects there with `QwpEgressServiceAccountUnsupportedError` before anything
+  is sent, rather than run as another account; one whose option is null runs as
+  the account the connection opened as. Failover treats a query that runs as a
+  service account as it treats a row window: one that would be replayed on such
   an endpoint fails with that error instead.
 
 ## Combined pooled client
