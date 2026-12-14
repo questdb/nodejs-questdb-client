@@ -39,12 +39,14 @@ import {
   QwpByteReader,
   QwpByteWriter,
   type QwpConnectionCloseInfo,
+  QwpEgressServiceAccountUnsupportedError,
   type QwpReconnectEvent,
   decodeQwpFrame,
   decodeQwpIngressSymbolDictionaryDelta,
   encodeQwpDurableAckPollFrame,
   encodeQwpFrame,
   encodeQwpIngressFrame,
+  encodeQwpQueryRequest,
   QWP_DURABLE_ACK_WEBSOCKET_PROTOCOL,
   QwpIngressNackError,
   QwpProtocolError,
@@ -56,6 +58,7 @@ import {
   QwpUpgradeError,
   QwpSymbolDictionary,
   readQwpVarintNumber,
+  writeQwpVarint,
 } from "../../packages/client-core/src/qwp";
 // Internal: neither package root exports these.
 import type { QwpBinaryConnection } from "../../packages/client-core/src/_qwp/_internal/binary-connection";
@@ -365,13 +368,16 @@ function serverInfoFrame(
     level: number;
   },
   version = 1,
+  capabilities = 0,
 ): Uint8Array {
   const writer = new QwpByteWriter();
   writer
     .writeUint8(QWP_EGRESS_MESSAGE.SERVER_INFO)
     .writeUint8(0)
     .writeBigUint64(1n)
-    .writeUint32(compression ? QWP_EGRESS_CAPABILITY.COMPRESSION : 0)
+    .writeUint32(
+      (compression ? QWP_EGRESS_CAPABILITY.COMPRESSION : 0) | capabilities,
+    )
     .writeBigInt64(123n)
     .writeUint16(0)
     .writeUint16(0);
@@ -2114,6 +2120,50 @@ describe("QWP WebSocket adapters", () => {
 
     await expect(connecting).rejects.toThrow("unsupported QWP version 2");
     expect(socket.closeCalls).toHaveLength(1);
+  });
+
+  it("runs a browser query as its sessionBootstrap account on a server that cannot name it", async () => {
+    // The bootstrap's qdbServiceAccount cookie opens every connection as the
+    // account, so a version 1 server runs a query as it without the name.
+    const socket = new FakeWebSocket();
+    const session = await connectQwpBrowserEgress({
+      url: "ws://localhost:9000/read/v1",
+      reconnect: false,
+      sessionBootstrap: {
+        authentication: { type: "bearer", token: "access-token" },
+        serviceAccount: "svc",
+        fetch: async () => new Response("{}", { status: 200 }),
+      },
+      webSocketFactory: () => {
+        queueMicrotask(() => {
+          socket.open();
+          socket.message(
+            serverInfoFrame(undefined, 1, QWP_EGRESS_CAPABILITY.QUERY_FLAGS),
+          );
+        });
+        return asQwpSocket(socket);
+      },
+    });
+    session.setServiceAccount("svc");
+
+    const query = await session.query("select 1");
+    expect(socket.sent).toEqual([
+      encodeQwpQueryRequest({ requestId: query.requestId, sql: "select 1" }),
+    ]);
+    const done = new QwpByteWriter()
+      .writeUint8(QWP_EGRESS_MESSAGE.EXEC_DONE)
+      .writeBigUint64(query.requestId)
+      .writeUint8(0);
+    writeQwpVarint(done, 0);
+    socket.message(encodeQwpFrame(done.toUint8Array()));
+    await query.completion;
+
+    // Any other account still needs a server that can name it.
+    await expect(
+      session.query("select 2", { serviceAccount: "analytics" }),
+    ).rejects.toBeInstanceOf(QwpEgressServiceAccountUnsupportedError);
+    expect(socket.sent).toHaveLength(1);
+    await session.close();
   });
 
   it("never requests durable ACK on a Node egress upgrade", async () => {

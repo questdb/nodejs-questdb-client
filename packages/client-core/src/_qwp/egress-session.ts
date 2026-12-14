@@ -279,7 +279,10 @@ export interface QwpEgressQueryOptions {
    * surrogate. A name needs a server that speaks QWP version 3 and advertises
    * QUERY_FLAGS; any other would not run the query as that account, so it
    * fails with {@link QwpEgressServiceAccountUnsupportedError} instead, as a
-   * row window does without QUERY_DETAILS.
+   * row window does without QUERY_DETAILS. The exception is the account a
+   * browser's `sessionBootstrap.serviceAccount` opens every connection as:
+   * such a server runs the query as that account anyway, so the query goes
+   * there without the name.
    */
   serviceAccount?: string | null;
 }
@@ -521,7 +524,10 @@ export class QwpEgressRowWindowUnsupportedError extends Error {
  * The query runs as a service account, and the endpoint cannot read the
  * account a query names: it speaks a QWP version below 3, or does not
  * advertise QUERY_FLAGS. Such a server would not run the query as that
- * account, so the query is not sent to it. Like {@link QwpEgressRowWindowUnsupportedError},
+ * account, so the query is not sent to it. The account a browser's
+ * `sessionBootstrap.serviceAccount` opens every connection as is the
+ * exception: the server runs the query as that account anyway, so the query
+ * goes there without the name. Like {@link QwpEgressRowWindowUnsupportedError},
  * `query()` rejects at once if the currently bound endpoint cannot read it,
  * and a query that failover would replay on such an endpoint fails through
  * its `completion` and iteration instead. The session keeps its account; set
@@ -1444,6 +1450,14 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * the account the application set since.
    */
   private serviceAccountEpoch = 0;
+  /**
+   * The service account every connection of the session opens as, null for
+   * the user it authenticates as: a browser's `sessionBootstrap.serviceAccount`,
+   * which its `qdbServiceAccount` cookie carries to each upgrade. A server that
+   * cannot read the account a query names runs a query as this one all the
+   * same.
+   */
+  private readonly openingServiceAccount: string | null;
   /** Initial SERVER_INFO; use serverInfo for the current post-failover snapshot. */
   readonly ready: Promise<QwpServerInfoMessage>;
 
@@ -1460,6 +1474,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     private readonly connection: QwpBinaryConnection,
     options: QwpEgressSessionOptions = {},
     replayHooks?: QwpEgressReplayHooks,
+    openingServiceAccount?: string,
   ) {
     if (token !== QWP_EGRESS_SESSION_CONSTRUCTOR) {
       throw new TypeError(
@@ -1492,6 +1507,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     this.bufferPoolSize = validated.bufferPoolSize;
     this.cancelDrainTimeoutMs = validated.cancelDrainTimeoutMs;
     this.decoder.maxBatchRows = validated.maxBatchRows;
+    this.openingServiceAccount = openingServiceAccount || null;
     let resolve!: (value: QwpServerInfoMessage) => void;
     let reject!: (error: unknown) => void;
     this.ready = new Promise<QwpServerInfoMessage>((res, rej) => {
@@ -1585,7 +1601,10 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * as a service account, the session's or the one its options name, fails
    * with {@link QwpEgressServiceAccountUnsupportedError} before it is sent; a
    * query whose options name null runs as the account the connection opened
-   * as.
+   * as. So does a query that runs as the service account a browser's
+   * `sessionBootstrap` opens every connection as, which such a server runs it
+   * as without the name: a session that read that account from a newer server
+   * keeps running its queries after failing over to an older one.
    */
   get serviceAccount(): string | null {
     return this.currentServiceAccount;
@@ -2332,6 +2351,23 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     this.currentServiceAccount = reported === "" ? null : reported;
   }
 
+  /**
+   * Whether the request runs as an account its connection does not open as,
+   * which only a server that reads the account a query names runs it as. Null
+   * is the account the connection opened as, and so is the account a
+   * browser's `sessionBootstrap` cookie opens every connection as.
+   */
+  private needsNamedAccount(
+    request: QwpReplayableQueryRequest,
+  ): request is QwpReplayableQueryRequest & {
+    readonly serviceAccount: string;
+  } {
+    return (
+      request.serviceAccount !== null &&
+      request.serviceAccount !== this.openingServiceAccount
+    );
+  }
+
   private acceptReconnectingTerminal(requestId: bigint): void {
     if (this.connection instanceof QwpReconnectingEgressConnection) {
       this.connection.acceptTerminal(requestId);
@@ -2420,8 +2456,8 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * run it as asked. A row window needs QUERY_DETAILS, and a server without it
    * would stream the whole result. A service account needs version 3 and
    * QUERY_FLAGS, and a server without them would not run the query as that
-   * account. A request still waiting for its first send is withdrawn the same
-   * way, before it leaves.
+   * account, unless every connection opens as it. A request still waiting for
+   * its first send is withdrawn the same way, before it leaves.
    */
   private withdrawUnreplayable(
     query: QwpEgressQuery,
@@ -2433,7 +2469,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     if (hasRowWindow(request) && !supportsQueryDetails(serverInfo)) {
       error = new QwpEgressRowWindowUnsupportedError(query.requestId);
     } else if (
-      request.serviceAccount !== null &&
+      this.needsNamedAccount(request) &&
       !supportsServiceAccounts(serverInfo)
     ) {
       error = new QwpEgressServiceAccountUnsupportedError(
@@ -2606,9 +2642,10 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     // runs reaches the session that way.
     if (supportsServiceAccounts(serverInfo)) {
       queryFlags |= QWP_QUERY_FLAG_SERVICE_ACCOUNT;
-    } else if (request.serviceAccount !== null) {
+    } else if (this.needsNamedAccount(request)) {
       // The server would not run the query as that account. A replay never
-      // gets here, see withdrawUnreplayable().
+      // gets here, see withdrawUnreplayable(). The account the connection
+      // opened as needs no name: the server runs the query as it anyway.
       throw new QwpEgressServiceAccountUnsupportedError(
         request.requestId,
         request.serviceAccount,
@@ -2993,6 +3030,12 @@ export async function connectQwpEgressSession(
   options: QwpEgressSessionOptions = {},
   /** Cancels a connection or SERVER_INFO handshake still in progress. */
   signal?: AbortSignal,
+  /**
+   * The service account every connection opens as, where the runtime knows
+   * it: a browser's `sessionBootstrap.serviceAccount`. Undefined for the user
+   * the connection authenticates as.
+   */
+  openingServiceAccount?: string,
 ): Promise<QwpEgressSession> {
   const validated = validateEgressSessionOptions(options);
   // Filled in by the session's constructor. Until it has run there is no
@@ -3051,6 +3094,7 @@ export async function connectQwpEgressSession(
       connection,
       options,
       replayHooks,
+      openingServiceAccount,
     );
     signal?.addEventListener("abort", abortOpening, { once: true });
     await session.ready;
@@ -3081,10 +3125,13 @@ export async function connectQwpEgressSession(
 export function createQwpEgressSession(
   connection: QwpBinaryConnection,
   options: QwpEgressSessionOptions = {},
+  openingServiceAccount?: string,
 ): QwpEgressSession {
   return new QwpEgressSession(
     QWP_EGRESS_SESSION_CONSTRUCTOR,
     connection,
     options,
+    undefined,
+    openingServiceAccount,
   );
 }

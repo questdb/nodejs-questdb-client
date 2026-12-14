@@ -2004,7 +2004,11 @@ const report = await session.query(sql, { serviceAccount: "reporting" });
   is sent, rather than run as another account; one whose option is null runs as
   the account the connection opened as. Failover treats a query that runs as a
   service account as it treats a row window: one that would be replayed on such
-  an endpoint fails with that error instead.
+  an endpoint fails with that error instead. The account a browser's
+  `sessionBootstrap.serviceAccount` opens every connection as is the exception:
+  such a server runs the query as that account anyway, so a session that read
+  it from a newer server sends its queries there, and failover replays them,
+  without naming it.
 
 ## Combined pooled client
 

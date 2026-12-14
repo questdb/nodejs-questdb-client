@@ -8458,12 +8458,15 @@ describe("QWP egress reconnect and replay", () => {
 
     /**
      * A session whose endpoints advertise `capabilities` and negotiate
-     * `versions`, version 1 where it names none.
+     * `versions`, version 1 where it names none, and whose connections open
+     * as `openingServiceAccount`, as a browser's sessionBootstrap cookie
+     * opens them.
      */
     async function failoverSession(
       capabilities: readonly number[],
       onFailoverReset?: (requestId: bigint) => void,
       versions: readonly number[] = [],
+      openingServiceAccount?: string,
     ): Promise<{
       session: Awaited<ReturnType<typeof connectQwpEgressSession>>;
       connections: FakeConnection[];
@@ -8508,6 +8511,8 @@ describe("QWP egress reconnect and replay", () => {
           reconnect: RECONNECT_ONCE,
           onFailoverReset: (event) => onFailoverReset?.(event.requestId),
         },
+        undefined,
+        openingServiceAccount,
       );
       return { session, connections, opened: () => opened };
     }
@@ -8970,6 +8975,63 @@ describe("QWP egress reconnect and replay", () => {
         third.receive(resultEnd(next.requestId));
         await next.completion;
         expect(session.serviceAccount).toBe("analytics");
+        await session.close();
+      });
+
+      it("replays a query as the account its connections open as on an endpoint that cannot name it", async () => {
+        // A browser's sessionBootstrap cookie opens every connection as its
+        // service account, which a version 3 endpoint reports. A version 1
+        // endpoint runs a query as that account too, without the name, so
+        // the session must not refuse it there.
+        const resets: bigint[] = [];
+        const { session, connections } = await failoverSession(
+          [FLAGS, FLAGS],
+          (requestId) => resets.push(requestId),
+          [v3, QWP_VERSION],
+          "svc",
+        );
+        const [first, second] = connections as VersionedFakeConnection[];
+        first.serviceAccountReport = "svc";
+        const opening = await session.query("select 1");
+        expect(first.sent[0]).toEqual(
+          naming(opening.requestId, "select 1", ""),
+        );
+        first.receive(resultEnd(opening.requestId));
+        await opening.completion;
+        expect(session.serviceAccount).toBe("svc");
+
+        const query = await session.query("select 2");
+        expect(first.sent[1]).toEqual(
+          naming(query.requestId, "select 2", "svc"),
+        );
+        first.drop();
+        await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+        expect(second.sent[0]).toEqual(
+          encodeQwpQueryRequest({
+            requestId: query.requestId,
+            sql: "select 2",
+          }),
+        );
+        expect(resets).toEqual([query.requestId]);
+        second.receive(resultEnd(query.requestId));
+        await expect(query.completion).resolves.toMatchObject({
+          kind: "result-end",
+        });
+
+        const next = await session.query("select 3");
+        await vi.waitFor(() => expect(second.sent).toHaveLength(2));
+        expect(second.sent[1]).toEqual(
+          encodeQwpQueryRequest({ requestId: next.requestId, sql: "select 3" }),
+        );
+        second.receive(resultEnd(next.requestId));
+        await next.completion;
+        expect(session.serviceAccount).toBe("svc");
+
+        // Any other account still needs an endpoint that can name it.
+        await expect(
+          session.query("select 4", { serviceAccount: "analytics" }),
+        ).rejects.toBeInstanceOf(QwpEgressServiceAccountUnsupportedError);
+        expect(second.sent).toHaveLength(2);
         await session.close();
       });
 

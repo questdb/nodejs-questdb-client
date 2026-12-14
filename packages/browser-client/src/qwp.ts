@@ -1385,6 +1385,10 @@ export async function connectQwpBrowserEgress(
     // declared row count sizes the decoder scratch on its own.
     options,
     signal,
+    // The bootstrap's qdbServiceAccount cookie opens every connection as this
+    // account, so a server that cannot read the account a query names still
+    // runs a query as it.
+    options.sessionBootstrap?.serviceAccount,
   );
 }
 
