@@ -568,12 +568,14 @@ advertises the `QUERY_DETAILS` capability, and `designatedTimestamp` and
 [QWP.md](QWP.md#error-positions-statistics-row-counts-and-paging) for how older
 servers are handled.
 
-Query results carry INTERVAL and NULL columns on a server that speaks QWP
-version 3, which both runtimes ask for. An INTERVAL value is `{ lo, hi, unit }`:
-two bounds in microseconds or nanoseconds, both inclusive, or the plain integers
-of the `lo:hi` range that slices arrays, which excludes `hi`
-(`QWP_INTERVAL_UNIT`). Every value of a NULL column, the type of an untyped
-`NULL`, is `null`. A server that speaks only version 1 fails such a query.
+Query results carry INTERVAL, NULL and LONG128 columns on a server that speaks
+QWP version 3, which both runtimes ask for. An INTERVAL value is
+`{ lo, hi, unit }`: two bounds in microseconds or nanoseconds, both inclusive,
+or the plain integers of the `lo:hi` range that slices arrays, which excludes
+`hi` (`QWP_INTERVAL_UNIT`). Every value of a NULL column, the type of an untyped
+`NULL`, is `null`. A LONG128 value is `{ low, high }`, its two halves as signed
+64-bit `bigint`s, as `to_long128(low, high)` takes them. A server that speaks
+only version 1 fails such a query.
 Version 3 also reports a STRING column as `QWP_COLUMN_TYPE.STRING` rather than
 VARCHAR, and a result column's schema names the `precision` of a DECIMAL column
 and the `dimensionality` of an array column. A Node query connection refuses
@@ -581,7 +583,7 @@ QuestDB 9.4.0 to 9.4.2 and Enterprise 3.3.0 to 3.3.1, which answer its request
 for version 3 with version 2, an earlier query wire format. A browser
 connection, or a Node one with `maxVersion: 1`, runs at version 1 there and
 times out waiting for the `SERVER_INFO` frame those servers send only at
-version 2; see [QWP.md](QWP.md#interval-and-null-result-columns).
+version 2; see [QWP.md](QWP.md#interval-null-and-long128-result-columns).
 
 `queryTimeoutMs` (connect-string key `query_timeout_ms`) sets the session's
 default query timeout; a per-query `timeoutMs` overrides it, and zero disables

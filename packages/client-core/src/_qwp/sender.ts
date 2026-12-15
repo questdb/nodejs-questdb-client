@@ -394,6 +394,7 @@ function stagedColumnBytes(column: StagedColumn): number {
     case QWP_COLUMN_TYPE.INTERVAL:
     case QWP_COLUMN_TYPE.NULL:
     case QWP_COLUMN_TYPE.STRING:
+    case QWP_COLUMN_TYPE.LONG128:
       throw new Error(
         `QWP column type 0x${column.type.toString(16)} is for query results only`,
       );

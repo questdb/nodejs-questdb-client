@@ -7,11 +7,11 @@ export const QWP_MAGIC = 0x31505751;
 export const QWP_VERSION = 1;
 /**
  * The highest QWP version this client asks the query endpoint for. Version 3
- * adds the INTERVAL and NULL result column types; a server that speaks only
- * version 1 negotiates that, and fails a query whose result has a column of
- * either type. Version 3 also keeps STRING result columns apart from VARCHAR,
- * and its schemas carry the precision of DECIMAL columns and the dimensions
- * of array columns.
+ * adds the INTERVAL, NULL and LONG128 result column types; a server that
+ * speaks only version 1 negotiates that, and fails a query whose result has a
+ * column of any of them. Version 3 also keeps STRING result columns apart
+ * from VARCHAR, and its schemas carry the precision of DECIMAL columns and the
+ * dimensions of array columns.
  *
  * The client does not speak version 2: QuestDB 9.4.0 to 9.4.2 and QuestDB
  * Enterprise 3.3.0 to 3.3.1 negotiate it for an earlier query wire format,
@@ -69,6 +69,12 @@ export const QWP_COLUMN_TYPE = {
    * connection sends STRING columns as VARCHAR.
    */
   STRING: 0x1b,
+  /**
+   * Query results only, on a QWP version 3 connection: a 128-bit value as two
+   * int64 halves, the low half first, in the layout of UUID. A value whose two
+   * halves are both -2^63 is NULL.
+   */
+  LONG128: 0x1c,
 } as const;
 
 export type QwpColumnType =

@@ -64,6 +64,7 @@ import type {
   QwpEgressQueryOptions,
   QwpEgressViewCallbackControl,
   QwpIntervalUnit,
+  QwpLong128Value,
   QwpResultValue,
 } from "../../packages/client-core/src/qwp";
 // Internal: neither package root exports these.
@@ -6301,6 +6302,61 @@ function resultBatchMessage(frame: Uint8Array) {
   return message;
 }
 
+const LONG_MIN = -(2n ** 63n);
+const LONG_MAX = 2n ** 63n - 1n;
+
+/**
+ * The values of the LONG128 column of `long128Batch()`, one per row: NULL in
+ * rows 1 and 4, and -2^63 in one half alone in rows 2 and 5, which makes a
+ * value.
+ */
+const LONG128_VALUES: readonly (QwpLong128Value | null)[] = [
+  { low: 1n, high: 2n },
+  null,
+  { low: LONG_MIN, high: 7n },
+  { low: -1n, high: LONG_MAX },
+  null,
+  { low: 0n, high: LONG_MIN },
+  { low: 0x1122334455667788n, high: -2n },
+];
+
+/**
+ * A first RESULT_BATCH of a version 3 connection, of two columns: LONG `x`
+ * holding the row number, and LONG128 `l` holding `LONG128_VALUES`.
+ */
+function long128Batch(requestId = 0n): Uint8Array {
+  const payload = new QwpByteWriter();
+  payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(requestId);
+  writeQwpVarint(payload, 0); // batch sequence
+  writeQwpVarint(payload, 0); // empty dictionary delta start
+  writeQwpVarint(payload, 0); // empty dictionary delta count
+  writeQwpVarint(payload, 0); // table name
+  writeQwpVarint(payload, LONG128_VALUES.length);
+  writeQwpVarint(payload, 2); // columns
+  writeString(payload, "x");
+  payload.writeUint8(QWP_COLUMN_TYPE.LONG);
+  writeString(payload, "l");
+  payload.writeUint8(QWP_COLUMN_TYPE.LONG128);
+  // x: no NULLs
+  payload.writeUint8(0);
+  for (let row = 0; row < LONG128_VALUES.length; row++) {
+    payload.writeBigInt64(BigInt(row));
+  }
+  // l: the null bitmap of rows 1 and 4, then the low and the high half of
+  // each non-NULL value
+  payload.writeUint8(1).writeUint8(0b10010);
+  for (const value of LONG128_VALUES) {
+    if (value !== null)
+      payload.writeBigInt64(value.low).writeBigInt64(value.high);
+  }
+  return versionedFrame(
+    payload.toUint8Array(),
+    3,
+    QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+    1,
+  );
+}
+
 describe("QWP version 3 result columns", () => {
   it("decodes INTERVAL and NULL columns into values", () => {
     const rows = 7;
@@ -6753,6 +6809,98 @@ describe("QWP version 3 result columns", () => {
     );
     expect(() => new QwpResultBatchDecoder().decode(truncated)).toThrow(
       /truncated QWP payload while reading decimal precision/,
+    );
+  });
+
+  it("decodes LONG128 columns into values", () => {
+    const message = resultBatchMessage(long128Batch());
+    expect(message.version).toBe(3);
+    const batch = new QwpResultBatchDecoder().decode(message);
+
+    expect(batch.columns[1]).toEqual({
+      name: "l",
+      type: QWP_COLUMN_TYPE.LONG128,
+      values: LONG128_VALUES,
+    });
+    expect([...batch.rows()][2]).toEqual([2n, { low: LONG_MIN, high: 7n }]);
+  });
+
+  it("reads LONG128 columns through views", () => {
+    const batch = new QwpResultBatchDecoder().decodeView(
+      resultBatchMessage(long128Batch()),
+    );
+    const long128 = batch.column(1);
+    expect(long128.type).toBe(QWP_COLUMN_TYPE.LONG128);
+    expect(long128.bytesPerValue).toBe(16);
+    expect(long128.nonNullCount).toBe(5);
+    expect(long128.valuesBytes()!.length).toBe(5 * 16);
+
+    for (let row = 0; row < LONG128_VALUES.length; row++) {
+      const value = LONG128_VALUES[row];
+      expect(long128.get(row)).toEqual(value);
+      expect(long128.isNull(row)).toBe(value === null);
+      expect(long128.getLong128Low(row)).toBe(value?.low ?? 0n);
+      expect(long128.getLong128High(row)).toBe(value?.high ?? 0n);
+      const rowView = batch.row(row);
+      expect(rowView.getLong(0)).toBe(BigInt(row));
+      expect(rowView.getLong128Low(1)).toBe(long128.getLong128Low(row));
+      expect(rowView.getLong128High(1)).toBe(long128.getLong128High(row));
+    }
+
+    // The typed accessors of other types refuse a LONG128 column, and the
+    // other way around.
+    expect(() => long128.getUuidLow(0)).toThrow(TypeError);
+    expect(() => batch.column(0).getLong128High(0)).toThrow(TypeError);
+
+    // A materialized copy equals what decode() makes of the same frame.
+    expect(batch.materialize().columns).toEqual(
+      new QwpResultBatchDecoder().decode(resultBatchMessage(long128Batch()))
+        .columns,
+    );
+  });
+
+  it("rejects a LONG128 column that ends early, and the type code after it", () => {
+    // A frame that ends inside the last value.
+    const frame = long128Batch();
+    const truncated = resultBatchMessage(
+      versionedFrame(
+        frame.subarray(QWP_HEADER_SIZE, frame.length - 1),
+        3,
+        QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+        1,
+      ),
+    );
+    expect(() => new QwpResultBatchDecoder().decode(truncated)).toThrow(
+      /truncated QWP payload while reading LONG128 high half/,
+    );
+    expect(() => new QwpResultBatchDecoder().decodeView(truncated)).toThrow(
+      /truncated QWP payload while reading LONG128 values/,
+    );
+
+    // 0x1d follows LONG128, and no type has it yet.
+    const payload = new QwpByteWriter();
+    payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(0n);
+    writeQwpVarint(payload, 0); // batch sequence
+    writeQwpVarint(payload, 0); // empty dictionary delta start
+    writeQwpVarint(payload, 0); // empty dictionary delta count
+    writeQwpVarint(payload, 0); // table name
+    writeQwpVarint(payload, 0); // rows
+    writeQwpVarint(payload, 1); // columns
+    writeString(payload, "u");
+    payload.writeUint8(QWP_COLUMN_TYPE.LONG128 + 1);
+    const unknown = resultBatchMessage(
+      versionedFrame(
+        payload.toUint8Array(),
+        3,
+        QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+        1,
+      ),
+    );
+    expect(() => new QwpResultBatchDecoder().decode(unknown)).toThrow(
+      "unsupported QWP result column type: 0x1d",
+    );
+    expect(() => new QwpResultBatchDecoder().decodeView(unknown)).toThrow(
+      "unsupported QWP result column type: 0x1d",
     );
   });
 });

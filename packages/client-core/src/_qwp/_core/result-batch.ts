@@ -55,6 +55,15 @@ export interface QwpUuidValue {
   high: bigint;
 }
 
+/**
+ * A LONG128 value, from a QWP version 3 connection: its two halves as signed
+ * 64-bit integers, as `to_long128(low, high)` takes them.
+ */
+export interface QwpLong128Value {
+  low: bigint;
+  high: bigint;
+}
+
 export interface QwpLong256Value {
   /** Little-endian 64-bit words; word 0 is least significant. */
   words: readonly [bigint, bigint, bigint, bigint];
@@ -91,6 +100,7 @@ export type QwpResultValue =
   | Uint8Array
   | QwpDecimalValue
   | QwpUuidValue
+  | QwpLong128Value
   | QwpLong256Value
   | QwpGeohashValue
   | QwpResultArrayValue
@@ -359,6 +369,7 @@ export class QwpResultColumnView {
       case QWP_COLUMN_TYPE.DECIMAL64:
         return 8;
       case QWP_COLUMN_TYPE.UUID:
+      case QWP_COLUMN_TYPE.LONG128:
       case QWP_COLUMN_TYPE.DECIMAL128:
       case QWP_COLUMN_TYPE.INTERVAL:
         return 16;
@@ -583,6 +594,26 @@ export class QwpResultColumnView {
       : layout.valuesView!.getBigUint64(dense * 16 + 8, true);
   }
 
+  /** Low half of a LONG128 value, signed. */
+  getLong128Low(rowIndex: number): bigint {
+    const { layout, dense } = this.valuePosition(
+      rowIndex,
+      QWP_COLUMN_TYPE.LONG128,
+    );
+    return dense < 0 ? 0n : layout.valuesView!.getBigInt64(dense * 16, true);
+  }
+
+  /** High half of a LONG128 value, signed. */
+  getLong128High(rowIndex: number): bigint {
+    const { layout, dense } = this.valuePosition(
+      rowIndex,
+      QWP_COLUMN_TYPE.LONG128,
+    );
+    return dense < 0
+      ? 0n
+      : layout.valuesView!.getBigInt64(dense * 16 + 8, true);
+  }
+
   getLong256Word(rowIndex: number, wordIndex: number): bigint {
     if (!Number.isInteger(wordIndex) || wordIndex < 0 || wordIndex > 3) {
       throw new RangeError(`LONG256 word index out of range: ${wordIndex}`);
@@ -710,6 +741,11 @@ export class QwpResultColumnView {
         return {
           low: view!.getBigUint64(dense * 16, true),
           high: view!.getBigUint64(dense * 16 + 8, true),
+        };
+      case QWP_COLUMN_TYPE.LONG128:
+        return {
+          low: view!.getBigInt64(dense * 16, true),
+          high: view!.getBigInt64(dense * 16 + 8, true),
         };
       case QWP_COLUMN_TYPE.LONG256:
         return {
@@ -921,6 +957,14 @@ export class QwpResultRowView {
 
   getUuidHigh(columnIndex: number): bigint {
     return this.column(columnIndex).getUuidHigh(this._rowIndex);
+  }
+
+  getLong128Low(columnIndex: number): bigint {
+    return this.column(columnIndex).getLong128Low(this._rowIndex);
+  }
+
+  getLong128High(columnIndex: number): bigint {
+    return this.column(columnIndex).getLong128High(this._rowIndex);
   }
 
   getLong256Word(columnIndex: number, wordIndex: number): bigint {
@@ -2004,6 +2048,9 @@ export class QwpResultBatchDecoder {
       case QWP_COLUMN_TYPE.UUID:
         this.readFixedView(reader, layout, count, 16, "UUID values");
         return;
+      case QWP_COLUMN_TYPE.LONG128:
+        this.readFixedView(reader, layout, count, 16, "LONG128 values");
+        return;
       case QWP_COLUMN_TYPE.LONG256:
         this.readFixedView(reader, layout, count, 32, "LONG256 values");
         return;
@@ -2307,6 +2354,12 @@ export class QwpResultBatchDecoder {
         dense = fillArray(count, () => ({
           low: reader.readBigUint64("UUID low bits"),
           high: reader.readBigUint64("UUID high bits"),
+        }));
+        break;
+      case QWP_COLUMN_TYPE.LONG128:
+        dense = fillArray(count, () => ({
+          low: reader.readBigInt64("LONG128 low half"),
+          high: reader.readBigInt64("LONG128 high half"),
         }));
         break;
       case QWP_COLUMN_TYPE.LONG256:

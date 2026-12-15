@@ -1777,15 +1777,15 @@ const session = await connectQwpBrowserEgress({
 });
 ```
 
-### INTERVAL and NULL result columns
+### INTERVAL, NULL and LONG128 result columns
 
-Query results carry INTERVAL and NULL columns from QWP version 3 on. The client
-asks for version 3: Node sends `X-QWP-Max-Version`, and browsers, which cannot set
-upgrade headers, the `qwp_max_version` URL parameter. The server answers with the
-highest version both speak, which every frame it sends carries, and
-`session.handshake.qwpVersion` reports it in both runtimes. Node's `maxVersion: 1`
-asks for version 1 alone; `maxVersion` takes only the versions queries speak, 1
-and 3.
+Query results carry INTERVAL, NULL and LONG128 columns from QWP version 3 on. The
+client asks for version 3: Node sends `X-QWP-Max-Version`, and browsers, which
+cannot set upgrade headers, the `qwp_max_version` URL parameter. The server
+answers with the highest version both speak, which every frame it sends carries,
+and `session.handshake.qwpVersion` reports it in both runtimes. Node's
+`maxVersion: 1` asks for version 1 alone; `maxVersion` takes only the versions
+queries speak, 1 and 3.
 
 - An INTERVAL column, `QWP_COLUMN_TYPE.INTERVAL`, holds `{ lo, hi, unit }` values:
   two int64 bounds in the column's `intervalUnit`, which is
@@ -1798,9 +1798,15 @@ and 3.
 - A NULL column, `QWP_COLUMN_TYPE.NULL`, is the type of an untyped NULL, such as
   `SELECT NULL`, the `NaN` literal, or a `CASE` whose every branch is NULL. Every
   value is `null`, and the column carries no data on the wire.
+- A LONG128 column, `QWP_COLUMN_TYPE.LONG128`, holds `{ low, high }` values: the
+  two halves of a 128-bit value as signed 64-bit `bigint`s, as
+  `to_long128(low, high)` takes them. A value whose two halves are both -2^63 is
+  `null`; one such half alone leaves a value. Views read the halves with
+  `getLong128Low()` and `getLong128High()`.
 
 A server that speaks only version 1 fails a query whose result has a column of
-either type with a `QwpEgressQueryError`, as all servers did before version 3.
+any of these types with a `QwpEgressQueryError`, as all servers did before
+version 3.
 
 Version 3 also reports the types of other columns as they were declared:
 
