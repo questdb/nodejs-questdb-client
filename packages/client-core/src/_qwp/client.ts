@@ -578,6 +578,28 @@ export class QwpQueryLease {
     return this.session.negotiatedZstdLevel;
   }
 
+  /**
+   * The service account this lease's queries run as, or null when they run as
+   * the account their connection opened as, usually the user the client
+   * authenticated as. See {@link QwpEgressSession.serviceAccount}. Every lease
+   * starts as that account: returning it discards the account a query or
+   * {@link setServiceAccount} set.
+   */
+  get serviceAccount(): string | null {
+    this.throwIfReleased();
+    return this.session.serviceAccount;
+  }
+
+  /**
+   * Runs this lease's next queries as the given service account, or, with null
+   * or "", as the account their connection opened as. See
+   * {@link QwpEgressSession.setServiceAccount}.
+   */
+  setServiceAccount(serviceAccount: string | null): void {
+    this.throwIfReleased();
+    this.session.setServiceAccount(serviceAccount);
+  }
+
   query(
     sql: string,
     options: QwpEgressQueryOptions = {},

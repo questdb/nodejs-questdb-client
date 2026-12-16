@@ -35,16 +35,23 @@ import {
   QWP_RECONNECT_EVENT_KIND,
   QWP_COLUMN_TYPE,
   QWP_EGRESS_CAPABILITY,
+  QWP_EGRESS_MAX_VERSION,
   QWP_FLAG_DEFER_COMMIT,
   QWP_EGRESS_MESSAGE,
   QWP_QUERY_FLAG_COUNT_ROWS,
+  QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
+  QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
+  QWP_QUERY_FLAG_SERVICE_ACCOUNT,
+  QWP_QUERY_FLAG_VARIABLES,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
+  QWP_HEADER_SIZE,
   QWP_SERVER_ROLE,
   QWP_STATUS,
+  QWP_VERSION,
   QWP_SENDER_ERROR_CATEGORY,
   QWP_SENDER_ERROR_POLICY,
   QWP_UPGRADE_ERROR_KIND,
@@ -56,6 +63,8 @@ import {
   type QwpSenderError,
   QwpEgressQueryError,
   QwpEgressRowWindowUnsupportedError,
+  QwpEgressServiceAccountUnsupportedError,
+  QwpEgressVariablesUnsupportedError,
   QwpEgressSessionClosedError,
   QWP_INGRESS_PROGRESS_KIND,
   QwpIngressAckAbandonedError,
@@ -300,6 +309,71 @@ class FakeConnection implements QwpBinaryConnection {
     this.closedSettled = true;
     this.incoming.end();
     this.resolveClosed(info);
+  }
+}
+
+/** The version byte of the QWP header, after the four-byte magic. */
+const FRAME_VERSION_OFFSET = 4;
+/** The payload length of the QWP header, a uint32 after the table count. */
+const FRAME_PAYLOAD_LENGTH_OFFSET = 8;
+
+/**
+ * Appends the `service_account` a server reports to a whole RESULT_END,
+ * EXEC_DONE or QUERY_ERROR frame: UTF-8 after its length as a varint, "" for
+ * the user.
+ */
+function reportingServiceAccount(
+  frame: Uint8Array,
+  account: string,
+): Uint8Array {
+  const writer = new QwpByteWriter();
+  const name = new TextEncoder().encode(account);
+  writeQwpVarint(writer, name.length);
+  writer.writeBytes(name);
+  const trailer = writer.toUint8Array();
+  const grown = new Uint8Array(frame.length + trailer.length);
+  grown.set(frame);
+  grown.set(trailer, frame.length);
+  new DataView(grown.buffer).setUint32(
+    FRAME_PAYLOAD_LENGTH_OFFSET,
+    grown.length - QWP_HEADER_SIZE,
+    true,
+  );
+  return grown;
+}
+
+/**
+ * A connection to a server that negotiated QWP `version`: every frame it
+ * receives carries that version, SERVER_INFO included, as every frame of
+ * such a server does.
+ */
+class VersionedFakeConnection extends FakeConnection {
+  /**
+   * The account the server reports, as one does after each query of a
+   * version 3 connection with QUERY_FLAGS, on which the session names its
+   * account with every query: each RESULT_END, EXEC_DONE and QUERY_ERROR
+   * received then ends with it. Undefined receives the frames as built.
+   */
+  serviceAccountReport?: string;
+
+  constructor(
+    endpoint: string,
+    private readonly version: number,
+  ) {
+    super(endpoint, { qwpVersion: version });
+  }
+
+  override receive(payload: Uint8Array): void {
+    const kind = payload[QWP_HEADER_SIZE];
+    const frame =
+      this.serviceAccountReport !== undefined &&
+      (kind === QWP_EGRESS_MESSAGE.RESULT_END ||
+        kind === QWP_EGRESS_MESSAGE.EXEC_DONE ||
+        kind === QWP_EGRESS_MESSAGE.QUERY_ERROR)
+        ? reportingServiceAccount(payload, this.serviceAccountReport)
+        : payload.slice();
+    frame[FRAME_VERSION_OFFSET] = this.version;
+    super.receive(frame);
   }
 }
 
@@ -8370,18 +8444,53 @@ describe("QWP egress reconnect and replay", () => {
       return encodeQwpFrame(payload.toUint8Array());
     }
 
-    /** Opens a session whose endpoints advertise the given capabilities. */
+    /**
+     * The first QUERY_REQUEST of a session, for "select 1" with `queryFlags`,
+     * as a version 3 endpoint with QUERY_FLAGS is sent it: naming the account
+     * the query runs as, the user's empty name here.
+     */
+    function namingUser(queryFlags = 0): Uint8Array {
+      return encodeQwpQueryRequest({
+        requestId: 0n,
+        sql: "select 1",
+        queryFlags: queryFlags | QWP_QUERY_FLAG_SERVICE_ACCOUNT,
+        serviceAccount: "",
+      });
+    }
+
+    /**
+     * A session whose endpoints advertise `capabilities` and negotiate
+     * `versions`, version 1 where it names none, and whose connections open
+     * as `openingServiceAccount`, as a browser's sessionBootstrap cookie
+     * opens them.
+     */
     async function failoverSession(
       capabilities: readonly number[],
       onFailoverReset?: (requestId: bigint) => void,
+      versions: readonly number[] = [],
+      openingServiceAccount?: string,
     ): Promise<{
       session: Awaited<ReturnType<typeof connectQwpEgressSession>>;
       connections: FakeConnection[];
       opened: () => number;
     }> {
-      const connections = capabilities.map(
-        (_, index) => new FakeConnection(`node-${index}`),
-      );
+      const connections = capabilities.map((advertised, index) => {
+        const version = versions[index];
+        if (version === undefined) return new FakeConnection(`node-${index}`);
+        const connection = new VersionedFakeConnection(
+          `node-${index}`,
+          version,
+        );
+        // The session names its account with every query there, the user's
+        // too, and the server reports the account after each.
+        if (
+          version >= 3 &&
+          (advertised & QWP_EGRESS_CAPABILITY.QUERY_FLAGS) !== 0
+        ) {
+          connection.serviceAccountReport = "";
+        }
+        return connection;
+      });
       let opened = 0;
       const session = await connectQwpEgressSession(
         async () => {
@@ -8404,6 +8513,8 @@ describe("QWP egress reconnect and replay", () => {
           reconnect: RECONNECT_ONCE,
           onFailoverReset: (event) => onFailoverReset?.(event.requestId),
         },
+        undefined,
+        openingServiceAccount,
       );
       return { session, connections, opened: () => opened };
     }
@@ -8514,6 +8625,117 @@ describe("QWP egress reconnect and replay", () => {
         await expect(query.completion).resolves.toMatchObject({
           rowCount: 5n,
           stats: { executeNanos: 1_000n },
+        });
+        await session.close();
+      }
+    });
+
+    it("asks a replacement endpoint for the designated timestamp it supports", async () => {
+      // A flag without a field of its own: dropped for an endpoint without
+      // QUERY_DETAILS, and for one that advertises it at version 1, whose
+      // baseline RESULT_END then decodes, and asked for again from a version
+      // 3 endpoint with it.
+      const v3 = QWP_EGRESS_MAX_VERSION;
+      const designatedResultEnd = (requestId: bigint, index: number) => {
+        const payload = new QwpByteWriter()
+          .writeUint8(QWP_EGRESS_MESSAGE.RESULT_END)
+          .writeBigUint64(requestId);
+        writeQwpVarint(payload, 0); // final sequence
+        writeQwpVarint(payload, 0); // total rows
+        payload.writeInt32(index);
+        return encodeQwpFrame(payload.toUint8Array());
+      };
+      const designated = namingUser(QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP);
+      const baseline = encodeQwpQueryRequest({
+        requestId: 0n,
+        sql: "select 1",
+      });
+      for (const [capabilities, versions, after] of [
+        [[DETAILS, QWP_EGRESS_CAPABILITY.QUERY_FLAGS], [v3, v3], namingUser()],
+        [[DETAILS, DETAILS], [v3, QWP_VERSION], baseline],
+      ] as const) {
+        const {
+          session,
+          connections: [first, second],
+        } = await failoverSession([...capabilities], undefined, [...versions]);
+        const query = await session.query("select 1", {
+          designatedTimestamp: true,
+        });
+        expect(first.sent[0]).toEqual(designated);
+        first.drop();
+        await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+        expect(second.sent[0]).toEqual(after);
+        second.receive(resultEnd(query.requestId));
+        const completion = await query.completion;
+        expect(completion).toMatchObject({ kind: "result-end" });
+        expect(completion).not.toHaveProperty("designatedTimestamp");
+        await session.close();
+      }
+      for (const [capabilities, versions, before] of [
+        [[QWP_EGRESS_CAPABILITY.QUERY_FLAGS, DETAILS], [v3, v3], namingUser()],
+        [[DETAILS, DETAILS], [QWP_VERSION, v3], baseline],
+      ] as const) {
+        const {
+          session,
+          connections: [first, second],
+        } = await failoverSession([...capabilities], undefined, [...versions]);
+        const query = await session.query("select 1", {
+          designatedTimestamp: true,
+        });
+        expect(first.sent[0]).toEqual(before);
+        first.drop();
+        await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+        expect(second.sent[0]).toEqual(designated);
+        second.receive(designatedResultEnd(query.requestId, 0));
+        await expect(query.completion).resolves.toMatchObject({
+          kind: "result-end",
+          designatedTimestamp: 0,
+        });
+        await session.close();
+      }
+    });
+
+    it("asks a replacement endpoint to omit BINARY values where it can", async () => {
+      // A flag without a field or a trailer of its own: dropped for an endpoint
+      // without QUERY_DETAILS, and for one that advertises it at version 1,
+      // which send the values, and asked for again from a version 3 endpoint
+      // with it.
+      const v3 = QWP_EGRESS_MAX_VERSION;
+      const omitted = namingUser(QWP_QUERY_FLAG_OMIT_BINARY_VALUES);
+      const baseline = encodeQwpQueryRequest({
+        requestId: 0n,
+        sql: "select 1",
+      });
+      for (const [capabilities, versions, before, after] of [
+        [
+          [DETAILS, QWP_EGRESS_CAPABILITY.QUERY_FLAGS],
+          [v3, v3],
+          omitted,
+          namingUser(),
+        ],
+        [
+          [QWP_EGRESS_CAPABILITY.QUERY_FLAGS, DETAILS],
+          [v3, v3],
+          namingUser(),
+          omitted,
+        ],
+        [[DETAILS, DETAILS], [v3, QWP_VERSION], omitted, baseline],
+        [[DETAILS, DETAILS], [QWP_VERSION, v3], baseline, omitted],
+      ] as const) {
+        const {
+          session,
+          connections: [first, second],
+        } = await failoverSession([...capabilities], undefined, [...versions]);
+        const query = await session.query("select 1", {
+          omitBinaryValues: true,
+        });
+        expect(first.sent[0]).toEqual(before);
+        first.drop();
+        await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+        expect(second.sent[0]).toEqual(after);
+        second.receive(resultEnd(query.requestId));
+        await expect(query.completion).resolves.toMatchObject({
+          kind: "result-end",
         });
         await session.close();
       }
@@ -8691,6 +8913,270 @@ describe("QWP egress reconnect and replay", () => {
       second.receive(resultEnd(next.requestId));
       await next.completion;
       await session.close();
+    });
+
+    describe("service accounts", () => {
+      const v3 = QWP_EGRESS_MAX_VERSION;
+      const FLAGS = QWP_EGRESS_CAPABILITY.QUERY_FLAGS;
+
+      function naming(
+        requestId: bigint,
+        sql: string,
+        serviceAccount: string,
+      ): Uint8Array {
+        return encodeQwpQueryRequest({
+          requestId,
+          sql,
+          queryFlags: QWP_QUERY_FLAG_SERVICE_ACCOUNT,
+          serviceAccount,
+        });
+      }
+
+      it("names the session's account on the endpoints it fails over to", async () => {
+        // ASSUME SERVICE ACCOUNT changes the account of one connection only.
+        // The session names it with every query, so a replay runs as it, and
+        // so does the next query once the session has moved on while idle.
+        const resets: bigint[] = [];
+        const { session, connections } = await failoverSession(
+          [FLAGS, FLAGS, FLAGS],
+          (requestId) => resets.push(requestId),
+          [v3, v3, v3],
+        );
+        const [first, second, third] = connections as VersionedFakeConnection[];
+        first.serviceAccountReport = "analytics";
+        const assume = await session.query("assume service account analytics");
+        first.receive(resultEnd(assume.requestId));
+        await assume.completion;
+        expect(session.serviceAccount).toBe("analytics");
+
+        const query = await session.query("select 1");
+        expect(first.sent[1]).toEqual(
+          naming(query.requestId, "select 1", "analytics"),
+        );
+        first.drop();
+        await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+        expect(second.sent[0]).toEqual(first.sent[1]);
+        expect(resets).toEqual([query.requestId]);
+        second.serviceAccountReport = "analytics";
+        second.receive(resultEnd(query.requestId));
+        await expect(query.completion).resolves.toMatchObject({
+          kind: "result-end",
+          serviceAccount: "analytics",
+        });
+
+        second.drop();
+        await vi.waitFor(() =>
+          expect(session.serverInfo?.nodeId).toBe("node-2"),
+        );
+        const next = await session.query("select 2");
+        await vi.waitFor(() => expect(third.sent).toHaveLength(1));
+        expect(third.sent[0]).toEqual(
+          naming(next.requestId, "select 2", "analytics"),
+        );
+        third.serviceAccountReport = "analytics";
+        third.receive(resultEnd(next.requestId));
+        await next.completion;
+        expect(session.serviceAccount).toBe("analytics");
+        await session.close();
+      });
+
+      it("replays a query as the account its connections open as on an endpoint that cannot name it", async () => {
+        // A browser's sessionBootstrap cookie opens every connection as its
+        // service account, which a version 3 endpoint reports. A version 1
+        // endpoint runs a query as that account too, without the name, so
+        // the session must not refuse it there.
+        const resets: bigint[] = [];
+        const { session, connections } = await failoverSession(
+          [FLAGS, FLAGS],
+          (requestId) => resets.push(requestId),
+          [v3, QWP_VERSION],
+          "svc",
+        );
+        const [first, second] = connections as VersionedFakeConnection[];
+        first.serviceAccountReport = "svc";
+        const opening = await session.query("select 1");
+        expect(first.sent[0]).toEqual(
+          naming(opening.requestId, "select 1", ""),
+        );
+        first.receive(resultEnd(opening.requestId));
+        await opening.completion;
+        expect(session.serviceAccount).toBe("svc");
+
+        const query = await session.query("select 2");
+        expect(first.sent[1]).toEqual(
+          naming(query.requestId, "select 2", "svc"),
+        );
+        first.drop();
+        await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+        expect(second.sent[0]).toEqual(
+          encodeQwpQueryRequest({
+            requestId: query.requestId,
+            sql: "select 2",
+          }),
+        );
+        expect(resets).toEqual([query.requestId]);
+        second.receive(resultEnd(query.requestId));
+        await expect(query.completion).resolves.toMatchObject({
+          kind: "result-end",
+        });
+
+        const next = await session.query("select 3");
+        await vi.waitFor(() => expect(second.sent).toHaveLength(2));
+        expect(second.sent[1]).toEqual(
+          encodeQwpQueryRequest({ requestId: next.requestId, sql: "select 3" }),
+        );
+        second.receive(resultEnd(next.requestId));
+        await next.completion;
+        expect(session.serviceAccount).toBe("svc");
+
+        // Any other account still needs an endpoint that can name it.
+        await expect(
+          session.query("select 4", { serviceAccount: "analytics" }),
+        ).rejects.toBeInstanceOf(QwpEgressServiceAccountUnsupportedError);
+        expect(second.sent).toHaveLength(2);
+        await session.close();
+      });
+
+      it.each([
+        ["a version 1 endpoint", [FLAGS, FLAGS], [v3, QWP_VERSION]],
+        ["an endpoint without QUERY_FLAGS", [FLAGS, 0], [v3, v3]],
+      ] as const)(
+        "fails a query that runs as a service account rather than replay it on %s",
+        async (_endpoint, capabilities, versions) => {
+          // The replacement would run the query as the user.
+          const resets: bigint[] = [];
+          const {
+            session,
+            connections: [first, second],
+          } = await failoverSession(
+            [...capabilities],
+            (requestId) => resets.push(requestId),
+            [...versions],
+          );
+          session.setServiceAccount("analytics");
+          const query = await session.query("select 1");
+          expect(first.sent).toEqual([
+            naming(query.requestId, "select 1", "analytics"),
+          ]);
+
+          first.drop();
+          const error = await query.completion.catch(
+            (caught: unknown) => caught,
+          );
+          expect(error).toBeInstanceOf(QwpEgressServiceAccountUnsupportedError);
+          expect(error).toMatchObject({
+            requestId: query.requestId,
+            serviceAccount: "analytics",
+          });
+          expect(resets).toEqual([]);
+
+          // The session keeps its account, so it runs no query there until
+          // it runs as the user.
+          expect(session.serviceAccount).toBe("analytics");
+          await expect(session.query("select 2")).rejects.toBeInstanceOf(
+            QwpEgressServiceAccountUnsupportedError,
+          );
+          session.setServiceAccount(null);
+          const next = await session.query("select 3");
+          await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+          expect(second.sent).toEqual([
+            encodeQwpQueryRequest({
+              requestId: next.requestId,
+              sql: "select 3",
+            }),
+          ]);
+          second.receive(resultEnd(next.requestId));
+          await next.completion;
+          await session.close();
+        },
+      );
+    });
+
+    describe("variables", () => {
+      const v3 = QWP_EGRESS_MAX_VERSION;
+      const FLAGS = QWP_EGRESS_CAPABILITY.QUERY_FLAGS;
+      const VARIABLES = "@lo := 10";
+
+      /** The request of a query that declares VARIABLES, as the user. */
+      function declaring(requestId: bigint, sql: string): Uint8Array {
+        return encodeQwpQueryRequest({
+          requestId,
+          sql,
+          queryFlags: QWP_QUERY_FLAG_SERVICE_ACCOUNT | QWP_QUERY_FLAG_VARIABLES,
+          serviceAccount: "",
+          variables: VARIABLES,
+        });
+      }
+
+      it("replays the variables on the endpoint it fails over to", async () => {
+        const resets: bigint[] = [];
+        const { session, connections } = await failoverSession(
+          [FLAGS, FLAGS],
+          (requestId) => resets.push(requestId),
+          [v3, v3],
+        );
+        const [first, second] = connections as VersionedFakeConnection[];
+        const query = await session.query("select @lo", {
+          variables: VARIABLES,
+        });
+        expect(first.sent[0]).toEqual(declaring(query.requestId, "select @lo"));
+        first.drop();
+        await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+        expect(second.sent[0]).toEqual(first.sent[0]);
+        expect(resets).toEqual([query.requestId]);
+        second.serviceAccountReport = "";
+        second.receive(resultEnd(query.requestId));
+        await expect(query.completion).resolves.toMatchObject({
+          kind: "result-end",
+        });
+        await session.close();
+      });
+
+      it.each([
+        ["a version 1 endpoint", [FLAGS, FLAGS], [v3, QWP_VERSION]],
+        ["an endpoint without QUERY_FLAGS", [FLAGS, 0], [v3, v3]],
+      ] as const)(
+        "fails a query that declares variables rather than replay it on %s",
+        async (_endpoint, capabilities, versions) => {
+          // The replacement would run the query without them.
+          const resets: bigint[] = [];
+          const {
+            session,
+            connections: [first, second],
+          } = await failoverSession(
+            [...capabilities],
+            (requestId) => resets.push(requestId),
+            [...versions],
+          );
+          const query = await session.query("select @lo", {
+            variables: VARIABLES,
+          });
+          expect(first.sent).toEqual([
+            declaring(query.requestId, "select @lo"),
+          ]);
+
+          first.drop();
+          const error = await query.completion.catch(
+            (caught: unknown) => caught,
+          );
+          expect(error).toBeInstanceOf(QwpEgressVariablesUnsupportedError);
+          expect(error).toMatchObject({ requestId: query.requestId });
+          expect(resets).toEqual([]);
+
+          // A query that declares none runs there.
+          const next = await session.query("select 1");
+          await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+          expect(second.sent).toEqual([
+            encodeQwpQueryRequest({
+              requestId: next.requestId,
+              sql: "select 1",
+            }),
+          ]);
+          second.receive(resultEnd(next.requestId));
+          await next.completion;
+          await session.close();
+        },
+      );
     });
   });
 
@@ -9827,6 +10313,202 @@ describe("QWP egress reconnect and replay", () => {
       kind: "result-end",
     });
     await session.close();
+  });
+
+  describe("endpoints that negotiated different QWP versions", () => {
+    // A rolling upgrade: the client asks every endpoint for version 3, and a
+    // node still on a release that speaks only version 1 negotiates 1. Each
+    // frame carries the version its connection negotiated, and the session
+    // checks it against that connection's SERVER_INFO, so a failover between
+    // the two has to move the check to the replacement's version.
+
+    /** Stamps `frame` with the QWP version its connection negotiated. */
+    function atVersion(frame: Uint8Array, version: number): Uint8Array {
+      frame[4] = version; // the byte after the four-byte magic
+      return frame;
+    }
+
+    /**
+     * A query's last frame as an endpoint of `version` sends it: on version
+     * 3, where the session names its account with every query, it reports
+     * the account the connection runs as, the user's.
+     */
+    function endingAt(frame: Uint8Array, version: number): Uint8Array {
+      return atVersion(
+        version >= 3 ? reportingServiceAccount(frame, "") : frame,
+        version,
+      );
+    }
+
+    /** The QUERY_REQUEST for `sql` as an endpoint of `version` is sent it. */
+    function requestAt(
+      requestId: bigint,
+      sql: string,
+      version: number,
+    ): Uint8Array {
+      return encodeQwpQueryRequest(
+        version >= 3
+          ? {
+              requestId,
+              sql,
+              queryFlags: QWP_QUERY_FLAG_SERVICE_ACCOUNT,
+              serviceAccount: "",
+            }
+          : { requestId, sql },
+      );
+    }
+
+    /**
+     * A session over `primary`, which negotiates `primaryVersion`, that fails
+     * over to `secondary`, which negotiates `secondaryVersion`, through the
+     * endpoint walker both runtimes use. Each node serves one connection: the
+     * one that goes away is down for its upgrade, so a session that cannot
+     * use the replacement runs out of endpoints instead of waiting.
+     */
+    async function versionedFailoverSession(
+      primaryVersion: number,
+      secondaryVersion: number,
+    ) {
+      const versions: Record<string, number> = {
+        primary: primaryVersion,
+        secondary: secondaryVersion,
+      };
+      const connections = new Map<string, FakeConnection>();
+      const resets: bigint[] = [];
+      const factory = createQwpEgressFailoverConnectionFactory(
+        "primary",
+        ["secondary"],
+        async (endpoint) => {
+          const name = String(endpoint);
+          if (connections.has(name)) {
+            throw new QwpUpgradeError(`${name} is down`, {
+              kind: QWP_UPGRADE_ERROR_KIND.TRANSPORT,
+              retryable: true,
+              tryNextEndpoint: true,
+            });
+          }
+          const connection = new FakeConnection(name);
+          connections.set(name, connection);
+          connection.receive(atVersion(serverInfo(name), versions[name]));
+          return connection;
+        },
+        {},
+        100,
+      );
+      const session = await connectQwpEgressSession(factory, {
+        reconnect: {
+          failoverMaxAttempts: 1,
+          failoverBackoffInitialMs: 0,
+          failoverBackoffMaxMs: 0,
+        },
+        onFailoverReset: (event) => void resets.push(event.requestId),
+      });
+      return { session, connections, resets };
+    }
+
+    it.each([
+      [3, 1],
+      [1, 3],
+    ] as const)(
+      "replays a query from a version %i endpoint on a version %i one",
+      async (from, to) => {
+        const { session, connections, resets } = await versionedFailoverSession(
+          from,
+          to,
+        );
+        expect(session.serverInfo?.version).toBe(from);
+        expect(session.handshake.qwpVersion).toBe(from);
+        const query = await session.query("select 1");
+        const primary = connections.get("primary")!;
+        expect(primary.sent).toEqual([
+          requestAt(query.requestId, "select 1", from),
+        ]);
+        // The old connection's last frame arrives, at its version, just
+        // before the connection is lost.
+        primary.receive(atVersion(emptyResultBatch(query.requestId), from));
+        primary.drop();
+
+        // The replay names the account only where the endpoint reads it.
+        await vi.waitFor(() =>
+          expect(connections.get("secondary")?.sent).toEqual([
+            requestAt(query.requestId, "select 1", to),
+          ]),
+        );
+        const secondary = connections.get("secondary")!;
+        secondary.receive(atVersion(emptyResultBatch(query.requestId), to));
+        secondary.receive(endingAt(resultEnd(query.requestId), to));
+        await expect(query.completion).resolves.toMatchObject({
+          kind: "result-end",
+          version: to,
+        });
+        expect(resets).toEqual([query.requestId]);
+        expect(session.serverInfo?.version).toBe(to);
+        expect(session.handshake.qwpVersion).toBe(to);
+        await session.close();
+      },
+    );
+
+    it("passes over an endpoint whose SERVER_INFO carries version 2", async () => {
+      // A node of QuestDB 9.4.0 to 9.4.2 negotiates version 2 for an earlier
+      // wire format. The walker reads the version from SERVER_INFO, as a
+      // browser has to, refuses it there, and connects to the next node.
+      const { session, connections } = await versionedFailoverSession(2, 3);
+      expect(session.serverInfo?.version).toBe(3);
+      expect(session.handshake.qwpVersion).toBe(3);
+      const primary = connections.get("primary")!;
+      await expect(primary.closed).resolves.toBeDefined();
+
+      const query = await session.query("select 1");
+      const secondary = connections.get("secondary")!;
+      await vi.waitFor(() => expect(secondary.sent).toHaveLength(1));
+      secondary.receive(endingAt(resultEnd(query.requestId), 3));
+      await expect(query.completion).resolves.toMatchObject({
+        kind: "result-end",
+        version: 3,
+      });
+      expect(primary.sent).toEqual([]);
+      await session.close();
+    });
+
+    it.each([
+      [3, 1],
+      [1, 3],
+    ] as const)(
+      "moves an idle session from a version %i endpoint to a version %i one",
+      async (from, to) => {
+        const { session, connections } = await versionedFailoverSession(
+          from,
+          to,
+        );
+        const first = await session.query("select 1");
+        const primary = connections.get("primary")!;
+        primary.receive(endingAt(resultEnd(first.requestId), from));
+        // The node goes away right behind its last terminal response.
+        primary.drop();
+        await expect(first.completion).resolves.toMatchObject({
+          kind: "result-end",
+          version: from,
+        });
+        await vi.waitFor(() => expect(session.serverInfo?.version).toBe(to));
+
+        const next = await session.query("select 2");
+        await vi.waitFor(() =>
+          expect(connections.get("secondary")?.sent).toHaveLength(1),
+        );
+        expect(connections.get("secondary")!.sent).toEqual([
+          requestAt(next.requestId, "select 2", to),
+        ]);
+        connections
+          .get("secondary")!
+          .receive(endingAt(resultEnd(next.requestId), to));
+        await expect(next.completion).resolves.toMatchObject({
+          kind: "result-end",
+          version: to,
+        });
+        expect(session.handshake.qwpVersion).toBe(to);
+        await session.close();
+      },
+    );
   });
 
   describe("query timeouts and drains across a lost connection", () => {
@@ -14212,7 +14894,11 @@ describe("QWP Node file replay store", () => {
       maxBytes: segmentFileSize,
       maxSegmentBytes: 1,
       backpressurePolicy: QWP_SF_BACKPRESSURE_POLICY.WAIT,
-      appendDeadlineMs: 250,
+      // Only bounds a regression in which the ACK never releases the append.
+      // Releasing it trims the segment, which fsyncs the ACK watermark, the
+      // manifest and the directory twice under any durability; on a loaded CI
+      // runner that outlasted a 250 ms deadline.
+      appendDeadlineMs: 5_000,
     });
     await store.load();
     // No appendSymbolDictionary() anywhere: the first reservation must not
@@ -14236,7 +14922,7 @@ describe("QWP Node file replay store", () => {
     await expect(blocked).resolves.toBeUndefined();
     expect(store.metrics.totalAppendTimeouts).toBe(0);
     await store.close();
-  });
+  }, 15_000);
 
   it("does not wait on a non-retryable append invariant", async () => {
     const directory = await trackedDirectory();

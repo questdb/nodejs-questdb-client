@@ -7,14 +7,20 @@ import {
   QWP_COMPRESSION_CODEC,
   QWP_EGRESS_CAPABILITY,
   QWP_QUERY_FLAG_COUNT_ROWS,
+  QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
+  QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
+  QWP_QUERY_FLAG_SERVICE_ACCOUNT,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
+  QWP_QUERY_FLAG_VARIABLES,
   QWP_RESET_MASK_DICTIONARY,
   QWP_STATUS,
   QwpBindSetter,
+  type QwpEgressMessage,
+  type QwpErrorSource,
   QwpExecDoneMessage,
   type QwpNegotiatedEgressCompression,
   QwpProtocolError,
@@ -25,8 +31,13 @@ import {
   QwpResultEndMessage,
   QwpServerInfoMessage,
 } from "./_core";
-import { validateQwpRowWindowBound } from "./_core/egress";
+import {
+  validateQwpRowWindowBound,
+  validateQwpServiceAccount,
+  validateQwpVariables,
+} from "./_core/egress";
 import { QwpAsyncQueue } from "./_internal/async-queue";
+import { sanitizeQwpDisplayText } from "./_internal/display-text";
 import { validateQwpMaxBatchRows } from "./_internal/egress-limits";
 import { monotonicNowMs } from "./_internal/monotonic-clock";
 import {
@@ -190,8 +201,9 @@ export interface QwpEgressQueryOptions {
    * come from the SQL engine, such as the cancellation `cancel()` sends, carry
    * no position.
    *
-   * Silently omitted, like `stats` and `countRows`, when the server does not
-   * advertise QUERY_DETAILS, so it is safe during a rolling upgrade.
+   * Silently omitted, like `stats`, `countRows` and `designatedTimestamp`,
+   * when the server does not advertise QUERY_DETAILS, so it is safe during a
+   * rolling upgrade.
    */
   errorPosition?: boolean;
   /**
@@ -210,6 +222,29 @@ export interface QwpEgressQueryOptions {
    * QUERY_DETAILS.
    */
   countRows?: boolean;
+  /**
+   * Ask the server which column of the result is its designated timestamp,
+   * which the result's completion then carries as `designatedTimestamp`: the
+   * column's index in the schema of the first batch, or -1 when the result has
+   * none, as QuestDB's `/exec` reports it in `timestamp`. Ignored by
+   * statements, and silently omitted when the server does not advertise
+   * QUERY_DETAILS or the connection negotiated a QWP version below 3: a
+   * server that advertises QUERY_DETAILS but speaks only version 1 predates
+   * the option, and its connections look like those of a newer server asked
+   * for version 1.
+   */
+  designatedTimestamp?: boolean;
+  /**
+   * Ask the server to leave the bytes of BINARY values out of the result, as
+   * QuestDB's `/exec` does, which sends every BINARY value as `[]`. Each
+   * non-null BINARY value then arrives empty, zero bytes long, and a null as
+   * null; the other columns are unchanged. The server neither copies nor
+   * sends the bytes. Ignored by statements, and silently omitted when the
+   * server does not advertise QUERY_DETAILS or the connection negotiated a
+   * QWP version below 3, as for `designatedTimestamp`: the server then sends
+   * the values in full.
+   */
+  omitBinaryValues?: boolean;
   /**
    * Rows to leave out at the start of the result set, like the offset of SQL
    * `LIMIT`. Zero, the default, leaves out none. A non-negative safe integer,
@@ -235,6 +270,42 @@ export interface QwpEgressQueryOptions {
    * included.
    */
   maxRows?: number | bigint;
+  /**
+   * The service account this query runs as instead of the session's, see
+   * {@link QwpEgressSession.serviceAccount}: a name, or null for the account
+   * the connection opened as. The server checks that the user may assume the
+   * account, and the query fails when not. Afterwards the session runs as the
+   * account the server reports, as after any query. For a pool of sessions
+   * that share one account: name it with each query.
+   *
+   * The name goes to the server verbatim, and must not hold a lone UTF-16
+   * surrogate. A name needs a server that speaks QWP version 3 and advertises
+   * QUERY_FLAGS; any other would not run the query as that account, so it
+   * fails with {@link QwpEgressServiceAccountUnsupportedError} instead, as a
+   * row window does without QUERY_DETAILS. The exception is the account a
+   * browser's `sessionBootstrap.serviceAccount` opens every connection as:
+   * such a server runs the query as that account anyway, so the query goes
+   * there without the name.
+   */
+  serviceAccount?: string | null;
+  /**
+   * Variables the query declares outside its SQL text, as the `variables`
+   * parameter of QuestDB's `/exec` does: the assignments of a DECLARE block
+   * without the DECLARE keyword, such as `@lo := 10, @sym := 'BTC-USD'`. The
+   * server reads them as a DECLARE block that opens a query, or an INSERT of a
+   * query's rows; other statements do not read them. A
+   * {@link QwpEgressQueryError} for an error in them carries `errorSource`
+   * `QWP_ERROR_SOURCE.VARIABLES`, and its `position`, with `errorPosition`,
+   * is the UTF-16 offset into this text rather than into `sql`. Null,
+   * undefined and "" declare none.
+   *
+   * The text must not hold a lone UTF-16 surrogate. Variables need a server
+   * that speaks QWP version 3 and advertises QUERY_FLAGS; any other would run
+   * the query without them, so it fails with
+   * {@link QwpEgressVariablesUnsupportedError} instead, as a row window does
+   * without QUERY_DETAILS.
+   */
+  variables?: string | null;
 }
 
 interface QwpValidatedEgressSessionOptions {
@@ -257,9 +328,20 @@ interface QwpReplayableQueryRequest {
   readonly errorPosition: boolean;
   readonly stats: boolean;
   readonly countRows: boolean;
+  readonly designatedTimestamp: boolean;
+  readonly omitBinaryValues: boolean;
   /** Absent rather than zero when no rows are skipped. */
   readonly skipRows?: number | bigint;
   readonly maxRows?: number | bigint;
+  /** Null for the account the connection opened as. */
+  readonly serviceAccount: string | null;
+  /**
+   * The session's count of setServiceAccount() calls when the query started.
+   * A later call is newer than the account the query reports.
+   */
+  readonly serviceAccountEpoch: number;
+  /** Absent rather than empty when the query declares no variables. */
+  readonly variables?: string;
   readonly onFailoverReset?: QwpEgressQueryOptions["onFailoverReset"];
 }
 
@@ -273,6 +355,25 @@ export const QWP_DEFAULT_EGRESS_BUFFER_POOL_SIZE = 4;
 const MAX_UINT64 = 0xffffffffffffffffn;
 /** No RESULT_BATCH has been decoded yet; batch sequences start at zero. */
 const NO_DECODED_BATCH = -1n;
+/**
+ * The first QWP version whose servers honour the designated timestamp and the
+ * omission of BINARY values. Servers that advertise QUERY_DETAILS shipped
+ * before them, negotiate version 1, and would ignore both flags, ending a
+ * result without the `designated_timestamp` trailer the client would read.
+ */
+const VERSION_3_QUERY_FLAGS_VERSION = 3;
+/**
+ * The first QWP version whose servers read the service account a query names.
+ * Servers that speak only version 1 ignore QWP_QUERY_FLAG_SERVICE_ACCOUNT, and
+ * would not run the query as the account.
+ */
+const SERVICE_ACCOUNT_VERSION = 3;
+/**
+ * The first QWP version whose servers read the variables a query declares.
+ * Servers that speak only version 1 ignore QWP_QUERY_FLAG_VARIABLES, and would
+ * run the query without them.
+ */
+const VARIABLES_VERSION = 3;
 function validateOptionalTimeout(
   value: number | undefined,
   name: string,
@@ -375,6 +476,20 @@ function supportsQueryDetails(serverInfo: QwpServerInfoMessage): boolean {
   return (serverInfo.capabilities & QWP_EGRESS_CAPABILITY.QUERY_DETAILS) !== 0;
 }
 
+function supportsServiceAccounts(serverInfo: QwpServerInfoMessage): boolean {
+  return (
+    (serverInfo.capabilities & QWP_EGRESS_CAPABILITY.QUERY_FLAGS) !== 0 &&
+    serverInfo.version >= SERVICE_ACCOUNT_VERSION
+  );
+}
+
+function supportsVariables(serverInfo: QwpServerInfoMessage): boolean {
+  return (
+    (serverInfo.capabilities & QWP_EGRESS_CAPABILITY.QUERY_FLAGS) !== 0 &&
+    serverInfo.version >= VARIABLES_VERSION
+  );
+}
+
 function hasRowWindow(request: QwpReplayableQueryRequest): boolean {
   return request.skipRows !== undefined || request.maxRows !== undefined;
 }
@@ -403,6 +518,25 @@ export class QwpEgressQueryError extends Error {
      * on the server or `CANCEL QUERY`.
      */
     readonly position?: number,
+    /**
+     * The service account the connection runs as after the failed query, ""
+     * for the user the session authenticated as. The session takes it, unless
+     * a setServiceAccount() call made after the query started has replaced it,
+     * see {@link QwpEgressSession.serviceAccount}. Present when the server
+     * reported it, as it does for a query of a version 3 connection; absent
+     * when it rejected the request before reading it, which changes no
+     * account. A query that names a service account the user may no longer
+     * assume fails, and reports "".
+     */
+    readonly serviceAccount?: string,
+    /**
+     * Where the error lies: `QWP_ERROR_SOURCE.VARIABLES` when it lies in the
+     * variables the query declared with `variables`, and `position` then
+     * indexes into their text rather than into the SQL, `QWP_ERROR_SOURCE.SQL`
+     * otherwise. Present when the query declared variables, unless the server
+     * rejected the request before reading it.
+     */
+    readonly errorSource?: QwpErrorSource,
   ) {
     super(message);
     this.name = "QwpEgressQueryError";
@@ -427,6 +561,51 @@ export class QwpEgressRowWindowUnsupportedError extends Error {
       `QWP endpoint does not advertise QUERY_DETAILS, which skipRows and maxRows require [requestId=${requestId}]`,
     );
     this.name = "QwpEgressRowWindowUnsupportedError";
+  }
+}
+
+/**
+ * The query runs as a service account, and the endpoint cannot read the
+ * account a query names: it speaks a QWP version below 3, or does not
+ * advertise QUERY_FLAGS. Such a server would not run the query as that
+ * account, so the query is not sent to it. The account a browser's
+ * `sessionBootstrap.serviceAccount` opens every connection as is the
+ * exception: the server runs the query as that account anyway, so the query
+ * goes there without the name. Like {@link QwpEgressRowWindowUnsupportedError},
+ * `query()` rejects at once if the currently bound endpoint cannot read it,
+ * and a query that failover would replay on such an endpoint fails through
+ * its `completion` and iteration instead. The session keeps its account; set
+ * it to null with {@link QwpEgressSession.setServiceAccount} to run as the
+ * account the connection opened as there.
+ */
+export class QwpEgressServiceAccountUnsupportedError extends Error {
+  constructor(
+    readonly requestId: bigint,
+    readonly serviceAccount: string,
+  ) {
+    super(
+      `QWP endpoint cannot run a query as a service account: it needs QWP version 3 and QUERY_FLAGS [requestId=${requestId}, serviceAccount=${sanitizeQwpDisplayText(serviceAccount)}]`,
+    );
+    this.name = "QwpEgressServiceAccountUnsupportedError";
+  }
+}
+
+/**
+ * The query declares variables, and the endpoint cannot read them: it speaks a
+ * QWP version below 3, or does not advertise QUERY_FLAGS. Such a server would
+ * run the query without them, so the query is not sent to it. Like
+ * {@link QwpEgressRowWindowUnsupportedError}, `query()` rejects at once if the
+ * currently bound endpoint cannot read them, and a query that failover would
+ * replay on such an endpoint fails through its `completion` and iteration
+ * instead. Declare them in the SQL text, with a DECLARE block that opens it,
+ * for such servers.
+ */
+export class QwpEgressVariablesUnsupportedError extends Error {
+  constructor(readonly requestId: bigint) {
+    super(
+      `QWP endpoint cannot read the variables a query declares: it needs QWP version 3 and QUERY_FLAGS [requestId=${requestId}]`,
+    );
+    this.name = "QwpEgressVariablesUnsupportedError";
   }
 }
 
@@ -1323,6 +1502,25 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * reported as the closed session it is rather than as a protocol fault.
    */
   private responseQueryFlags = 0;
+  /**
+   * The service account the session's queries run as, null for the account
+   * their connection opened as. See {@link serviceAccount}.
+   */
+  private currentServiceAccount: string | null = null;
+  /**
+   * Counts setServiceAccount() calls. A query that started before the latest
+   * one ran under an older choice, so the account it reports does not replace
+   * the account the application set since.
+   */
+  private serviceAccountEpoch = 0;
+  /**
+   * The service account every connection of the session opens as, null for
+   * the user it authenticates as: a browser's `sessionBootstrap.serviceAccount`,
+   * which its `qdbServiceAccount` cookie carries to each upgrade. A server that
+   * cannot read the account a query names runs a query as this one all the
+   * same.
+   */
+  private readonly openingServiceAccount: string | null;
   /** Initial SERVER_INFO; use serverInfo for the current post-failover snapshot. */
   readonly ready: Promise<QwpServerInfoMessage>;
 
@@ -1339,6 +1537,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     private readonly connection: QwpBinaryConnection,
     options: QwpEgressSessionOptions = {},
     replayHooks?: QwpEgressReplayHooks,
+    openingServiceAccount?: string,
   ) {
     if (token !== QWP_EGRESS_SESSION_CONSTRUCTOR) {
       throw new TypeError(
@@ -1371,6 +1570,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     this.bufferPoolSize = validated.bufferPoolSize;
     this.cancelDrainTimeoutMs = validated.cancelDrainTimeoutMs;
     this.decoder.maxBatchRows = validated.maxBatchRows;
+    this.openingServiceAccount = openingServiceAccount || null;
     let resolve!: (value: QwpServerInfoMessage) => void;
     let reject!: (error: unknown) => void;
     this.ready = new Promise<QwpServerInfoMessage>((res, rej) => {
@@ -1436,6 +1636,59 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    */
   get serverInfo(): QwpServerInfoMessage | undefined {
     return this.currentServerInfo;
+  }
+
+  /**
+   * The service account the session's queries run as, or null when they run
+   * as the account their connection opened as: the user the session
+   * authenticated as, or, in a browser, the service account that the
+   * `sessionBootstrap` assumed, which the `qdbServiceAccount` cookie carries
+   * to every connection. `ASSUME SERVICE ACCOUNT` and `EXIT SERVICE ACCOUNT`
+   * change it, as does {@link setServiceAccount}. So does the server when the
+   * user can no longer assume the account: the query that finds out fails,
+   * and the session runs as the account its connection opened as again, the
+   * user unless a browser's cookie opened it as a service account. The server
+   * reports the account with the last frame of each query, before the query's
+   * `completion` settles, and the session names it with each query, so it
+   * holds across failover reconnects. A report does not undo a
+   * {@link setServiceAccount} call made after its query started: the account
+   * set then is the newer choice. A session whose connection opened as a
+   * service account reads that account once a query has reported it. On such
+   * a connection, `EXIT SERVICE ACCOUNT` lasts until the next query, which
+   * runs as the account the connection opened as again: only an `/exec`
+   * request can clear the cookie.
+   *
+   * This needs a server that speaks QWP version 3 and advertises QUERY_FLAGS.
+   * On a connection to any other, `ASSUME SERVICE ACCOUNT` lasts only as long
+   * as the connection, this property does not see it, and a query that runs
+   * as a service account, the session's or the one its options name, fails
+   * with {@link QwpEgressServiceAccountUnsupportedError} before it is sent; a
+   * query whose options name null runs as the account the connection opened
+   * as. So does a query that runs as the service account a browser's
+   * `sessionBootstrap` opens every connection as, which such a server runs it
+   * as without the name: a session that read that account from a newer server
+   * keeps running its queries after failing over to an older one.
+   */
+  get serviceAccount(): string | null {
+    return this.currentServiceAccount;
+  }
+
+  /**
+   * Runs the session's next queries as the given service account, as
+   * `ASSUME SERVICE ACCOUNT` does, or, with null or "", as the account their
+   * connection opened as, usually the user the session authenticated as. The
+   * server checks the account with the next query: when the user may not
+   * assume it, that query fails, and the session runs as the account its
+   * connection opened as again. A query already sent is not affected, and the
+   * account it reports when it ends does not replace the one set here. See
+   * {@link QwpEgressSession.serviceAccount}.
+   *
+   * @param serviceAccount name of the service account, sent verbatim; it must
+   * not hold a lone UTF-16 surrogate
+   */
+  setServiceAccount(serviceAccount: string | null): void {
+    this.currentServiceAccount = validateQwpServiceAccount(serviceAccount);
+    this.serviceAccountEpoch++;
   }
 
   /** Effective codec and level echoed by the server on the active endpoint. */
@@ -1520,6 +1773,13 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     }
     const skipRows = validateRowWindowOption(options.skipRows, "skipRows");
     const maxRows = validateRowWindowOption(options.maxRows, "maxRows");
+    // Validated now, taken when the query starts: a query that waits for an
+    // earlier one to end runs as the account that one leaves.
+    const serviceAccountOption =
+      options.serviceAccount === undefined
+        ? undefined
+        : validateQwpServiceAccount(options.serviceAccount);
+    const variables = validateQwpVariables(options.variables);
     const start = this.beginQueryStart();
     try {
       await this.waitToStart(timeoutMs, deadline, start.abandoned);
@@ -1575,9 +1835,17 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       errorPosition: options.errorPosition === true,
       stats: options.stats === true,
       countRows: options.countRows === true,
+      designatedTimestamp: options.designatedTimestamp === true,
+      omitBinaryValues: options.omitBinaryValues === true,
       // Skipping no rows is no row window, so it needs no capability.
       skipRows: skipRows === 0 || skipRows === 0n ? undefined : skipRows,
       maxRows,
+      serviceAccount:
+        serviceAccountOption === undefined
+          ? this.currentServiceAccount
+          : serviceAccountOption,
+      serviceAccountEpoch: this.serviceAccountEpoch,
+      variables,
       onFailoverReset: options.onFailoverReset,
     };
     this.decoder.resetQuerySchema();
@@ -1587,7 +1855,10 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     let sending: Promise<void>;
     try {
       // Throws QwpEgressRowWindowUnsupportedError, before anything is sent,
-      // for a row window the endpoint does not support.
+      // for a row window the endpoint does not support,
+      // QwpEgressServiceAccountUnsupportedError for a service account it
+      // cannot read, and QwpEgressVariablesUnsupportedError for variables it
+      // cannot read.
       sending = this.sendQueryRequest(
         this.encodeQueryRequest(request, this.currentServerInfo!),
         () => this.active !== query,
@@ -1863,7 +2134,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     this.pendingStarts.clear();
     if (this.failure || this.closing) return false;
     const active = this.active;
-    if (!active) return true;
+    if (!active) return this.resetServiceAccountForPool();
     const idle = this.waitUntilIdle();
     // Bounded by the same ceiling close() uses. The CANCEL this sends waits
     // for a live connection, so a reconnect can hold it -- and that reconnect
@@ -1889,7 +2160,23 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     }
     // A query still active here means the drain deadline won, so this physical
     // session is no longer safe to hand to the next borrower.
-    return !this.failure && !this.closing && this.active === undefined;
+    return (
+      !this.failure &&
+      !this.closing &&
+      this.active === undefined &&
+      this.resetServiceAccountForPool()
+    );
+  }
+
+  /**
+   * A service account the borrower assumed lasts for its borrow only: the
+   * next borrower starts as the account the connection opened as. Runs once
+   * the borrower's last query has ended, whose report could otherwise restore
+   * it.
+   */
+  private resetServiceAccountForPool(): true {
+    this.currentServiceAccount = null;
+    return true;
   }
 
   private async closeNow(code: number, reason: string): Promise<void> {
@@ -1952,6 +2239,25 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     }
   }
 
+  /**
+   * Rejects a frame whose version is not the one the connection negotiated.
+   * Every frame the server sends carries that version, SERVER_INFO first, so
+   * a frame of another version is corrupt, as one of a version this client
+   * does not speak is.
+   */
+  private checkFrameVersion(message: QwpEgressMessage): void {
+    const serverInfo = this.currentServerInfo;
+    if (
+      serverInfo !== undefined &&
+      message.kind !== "server-info" &&
+      message.version !== serverInfo.version
+    ) {
+      throw new QwpProtocolError(
+        `QWP frame version ${message.version} does not match the negotiated version ${serverInfo.version}`,
+      );
+    }
+  }
+
   private async consumeMessages(): Promise<void> {
     try {
       for await (const payload of this.connection.messages) {
@@ -1960,6 +2266,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
             payload,
             this.responseQueryFlags,
           );
+          this.checkFrameVersion(message);
           switch (message.kind) {
             case "server-info":
               if (this.currentServerInfo) {
@@ -2024,6 +2331,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
             }
             case "result-end": {
               const query = this.requireActive(message.requestId);
+              this.adoptServiceAccount(message.serviceAccount);
               await query.finish(message);
               this.clearCancelDrain(message.requestId);
               this.acceptReconnectingTerminal(message.requestId);
@@ -2032,6 +2340,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
             }
             case "exec-done": {
               const query = this.requireActive(message.requestId);
+              this.adoptServiceAccount(message.serviceAccount);
               await query.finish(message);
               this.clearCancelDrain(message.requestId);
               this.acceptReconnectingTerminal(message.requestId);
@@ -2040,12 +2349,15 @@ export class QwpEgressSession implements QwpEgressQueryControl {
             }
             case "query-error": {
               const query = this.requireActive(message.requestId);
+              this.adoptServiceAccount(message.serviceAccount);
               await query.finishError(
                 new QwpEgressQueryError(
                   message.requestId,
                   message.status,
                   message.message,
                   message.position,
+                  message.serviceAccount,
+                  message.errorSource,
                 ),
               );
               this.clearCancelDrain(message.requestId);
@@ -2088,6 +2400,39 @@ export class QwpEgressSession implements QwpEgressQueryControl {
           .catch(() => undefined);
       }
     }
+  }
+
+  /**
+   * Takes the service account a terminal frame of the active query reports,
+   * the account the connection runs as after the query, before the query
+   * settles: "" for the user. Undefined, when the frame carries none, changes
+   * nothing, and so does a report that a setServiceAccount() call made after
+   * the query started has overtaken: that call is the newer choice, and the
+   * next query names it.
+   */
+  private adoptServiceAccount(reported: string | undefined): void {
+    if (reported === undefined) return;
+    if (this.activeRequest?.serviceAccountEpoch !== this.serviceAccountEpoch) {
+      return;
+    }
+    this.currentServiceAccount = reported === "" ? null : reported;
+  }
+
+  /**
+   * Whether the request runs as an account its connection does not open as,
+   * which only a server that reads the account a query names runs it as. Null
+   * is the account the connection opened as, and so is the account a
+   * browser's `sessionBootstrap` cookie opens every connection as.
+   */
+  private needsNamedAccount(
+    request: QwpReplayableQueryRequest,
+  ): request is QwpReplayableQueryRequest & {
+    readonly serviceAccount: string;
+  } {
+    return (
+      request.serviceAccount !== null &&
+      request.serviceAccount !== this.openingServiceAccount
+    );
   }
 
   private acceptReconnectingTerminal(requestId: bigint): void {
@@ -2176,29 +2521,41 @@ export class QwpEgressSession implements QwpEgressQueryControl {
   /**
    * Fails the active query rather than replaying it on an endpoint that cannot
    * run it as asked. A row window needs QUERY_DETAILS, and a server without it
-   * would stream the whole result. A request still waiting for its first send
-   * is withdrawn the same way, before it leaves.
+   * would stream the whole result. A service account needs version 3 and
+   * QUERY_FLAGS, and a server without them would not run the query as that
+   * account, unless every connection opens as it. Variables need version 3 and
+   * QUERY_FLAGS too, and a server without them would run the query without
+   * them. A request still waiting for its first send is withdrawn the same
+   * way, before it leaves.
    */
   private withdrawUnreplayable(
     query: QwpEgressQuery,
     serverInfo: QwpServerInfoMessage,
   ): void {
     const request = this.activeRequest;
-    if (
-      this.active !== query ||
-      !request ||
-      !hasRowWindow(request) ||
-      supportsQueryDetails(serverInfo)
+    if (this.active !== query || !request) return;
+    let error: Error;
+    if (hasRowWindow(request) && !supportsQueryDetails(serverInfo)) {
+      error = new QwpEgressRowWindowUnsupportedError(query.requestId);
+    } else if (
+      this.needsNamedAccount(request) &&
+      !supportsServiceAccounts(serverInfo)
     ) {
+      error = new QwpEgressServiceAccountUnsupportedError(
+        query.requestId,
+        request.serviceAccount,
+      );
+    } else if (
+      request.variables !== undefined &&
+      !supportsVariables(serverInfo)
+    ) {
+      error = new QwpEgressVariablesUnsupportedError(query.requestId);
+    } else {
       return;
     }
     // A no-op for a consumer that has already retired. A cancellation the
     // application asked for first is still reported as its own.
-    query.retire(
-      query.cancelledByUser
-        ? query.cancelledError()
-        : new QwpEgressRowWindowUnsupportedError(query.requestId),
-    );
+    query.retire(query.cancelledByUser ? query.cancelledError() : error);
     this.clearCancelDrain(query.requestId);
     if (this.connection instanceof QwpReconnectingEgressConnection) {
       this.connection.dropReplay(query.requestId);
@@ -2332,16 +2689,49 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       if (request.errorPosition) queryFlags |= QWP_QUERY_FLAG_ERROR_POSITION;
       if (request.stats) queryFlags |= QWP_QUERY_FLAG_STATS;
       if (request.countRows) queryFlags |= QWP_QUERY_FLAG_COUNT_ROWS;
+      // These two came with version 3: below it they are dropped, as the
+      // reports above are without QUERY_DETAILS.
+      if (serverInfo.version >= VERSION_3_QUERY_FLAGS_VERSION) {
+        if (request.designatedTimestamp) {
+          queryFlags |= QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP;
+        }
+        if (request.omitBinaryValues) {
+          queryFlags |= QWP_QUERY_FLAG_OMIT_BINARY_VALUES;
+        }
+      }
       if (request.skipRows !== undefined) {
         queryFlags |= QWP_QUERY_FLAG_SKIP_ROWS;
       }
       if (request.maxRows !== undefined) queryFlags |= QWP_QUERY_FLAG_MAX_ROWS;
     } else if (hasRowWindow(request)) {
-      // The reports above are dropped on such an endpoint, as the dictionary
-      // reset is without QUERY_FLAGS, so they stay safe in a rolling upgrade.
+      // The reports above, and the omission of BINARY values, are dropped on
+      // such an endpoint, as the dictionary reset is without QUERY_FLAGS, so
+      // they stay safe in a rolling upgrade.
       // A row window cannot be: the server would stream every row. A replay
       // never gets here, see withdrawUnreplayable().
       throw new QwpEgressRowWindowUnsupportedError(request.requestId);
+    }
+    // Every query names the account it runs as, the user's too, and so asks
+    // for the account the connection runs as afterwards: an ASSUME the query
+    // runs reaches the session that way.
+    if (supportsServiceAccounts(serverInfo)) {
+      queryFlags |= QWP_QUERY_FLAG_SERVICE_ACCOUNT;
+    } else if (this.needsNamedAccount(request)) {
+      // The server would not run the query as that account. A replay never
+      // gets here, see withdrawUnreplayable(). The account the connection
+      // opened as needs no name: the server runs the query as it anyway.
+      throw new QwpEgressServiceAccountUnsupportedError(
+        request.requestId,
+        request.serviceAccount,
+      );
+    }
+    if (request.variables !== undefined) {
+      // A server that cannot read them would run the query without them. A
+      // replay never gets here, see withdrawUnreplayable().
+      if (!supportsVariables(serverInfo)) {
+        throw new QwpEgressVariablesUnsupportedError(request.requestId);
+      }
+      queryFlags |= QWP_QUERY_FLAG_VARIABLES;
     }
     const payload = encodeQwpQueryRequest({
       requestId: request.requestId,
@@ -2353,6 +2743,11 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       // Each is set exactly when its flag is, as the encoder requires.
       skipRows: request.skipRows,
       maxRows: request.maxRows,
+      serviceAccount:
+        (queryFlags & QWP_QUERY_FLAG_SERVICE_ACCOUNT) !== 0
+          ? (request.serviceAccount ?? "")
+          : undefined,
+      variables: request.variables,
     });
     this.responseQueryFlags = queryFlags;
     return payload;
@@ -2718,6 +3113,12 @@ export async function connectQwpEgressSession(
   options: QwpEgressSessionOptions = {},
   /** Cancels a connection or SERVER_INFO handshake still in progress. */
   signal?: AbortSignal,
+  /**
+   * The service account every connection opens as, where the runtime knows
+   * it: a browser's `sessionBootstrap.serviceAccount`. Undefined for the user
+   * the connection authenticates as.
+   */
+  openingServiceAccount?: string,
 ): Promise<QwpEgressSession> {
   const validated = validateEgressSessionOptions(options);
   // Filled in by the session's constructor. Until it has run there is no
@@ -2776,6 +3177,7 @@ export async function connectQwpEgressSession(
       connection,
       options,
       replayHooks,
+      openingServiceAccount,
     );
     signal?.addEventListener("abort", abortOpening, { once: true });
     await session.ready;
@@ -2806,10 +3208,13 @@ export async function connectQwpEgressSession(
 export function createQwpEgressSession(
   connection: QwpBinaryConnection,
   options: QwpEgressSessionOptions = {},
+  openingServiceAccount?: string,
 ): QwpEgressSession {
   return new QwpEgressSession(
     QWP_EGRESS_SESSION_CONSTRUCTOR,
     connection,
     options,
+    undefined,
+    openingServiceAccount,
   );
 }
