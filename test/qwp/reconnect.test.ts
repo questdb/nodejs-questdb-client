@@ -8980,6 +8980,35 @@ describe("QWP egress reconnect and replay", () => {
         await session.close();
       });
 
+      it("sends a query as the account it names, and replays it as that one", async () => {
+        // A reconnecting session encodes the request again for each connection
+        // it sends it on: each time as the account the query named, whatever
+        // the session runs as, then or since.
+        const { session, connections } = await failoverSession(
+          [FLAGS, FLAGS],
+          undefined,
+          [v3, v3],
+        );
+        const [first, second] = connections as VersionedFakeConnection[];
+        session.setServiceAccount("analytics");
+        const query = await session.query("select 1", {
+          serviceAccount: "reporting",
+        });
+        const named = naming(query.requestId, "select 1", "reporting");
+        expect(first.sent).toEqual([named]);
+        session.setServiceAccount("writer");
+
+        first.drop();
+        await vi.waitFor(() => expect(second.sent).toEqual([named]));
+        second.serviceAccountReport = "reporting";
+        second.receive(resultEnd(query.requestId));
+        await expect(query.completion).resolves.toMatchObject({
+          serviceAccount: "reporting",
+        });
+        expect(session.serviceAccount).toBe("writer");
+        await session.close();
+      });
+
       it("replays a query as the account its connections open as on an endpoint that cannot name it", async () => {
         // A browser's sessionBootstrap cookie opens every connection as its
         // service account, which a version 3 endpoint reports. A version 1
@@ -9137,6 +9166,11 @@ describe("QWP egress reconnect and replay", () => {
 
       it.each([
         ["assumed in SQL", "ASSUME service account svc", undefined],
+        [
+          "assumed in SQL behind a comment",
+          "/* nightly job */ assume service account svc",
+          undefined,
+        ],
         ["named by a query", "select 1", "svc"],
       ] as const)(
         "refuses an account %s on an endpoint that cannot name it",

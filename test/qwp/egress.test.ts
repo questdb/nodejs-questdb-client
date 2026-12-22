@@ -6566,6 +6566,33 @@ describe("QWP version 3 result columns", () => {
     }
   });
 
+  it("reads INTERVAL bounds as signed integers, a NULL bound included", () => {
+    // Bounds before 1970 are negative, and -2^63 is a NULL bound.
+    const bounds: [bigint, bigint][] = [
+      [-86_400_000_000n, -1n],
+      [LONG_MIN, 5n],
+      [-5n, LONG_MIN],
+    ];
+    for (const [lo, hi] of bounds) {
+      // One row, whose bounds are the last 16 bytes of the frame.
+      const frame = intervalAndNullBatch(1, QWP_INTERVAL_UNIT.MICROS);
+      const view = new DataView(frame.buffer, frame.byteOffset);
+      view.setBigInt64(frame.length - 16, lo, true);
+      view.setBigInt64(frame.length - 8, hi, true);
+      const message = resultBatchMessage(frame);
+      const value = { lo, hi, unit: QWP_INTERVAL_UNIT.MICROS };
+
+      const batch = new QwpResultBatchDecoder().decode(message);
+      expect(batch.columns[2].values).toEqual([value]);
+      const interval = new QwpResultBatchDecoder()
+        .decodeView(message)
+        .column(2);
+      expect(interval.get(0)).toEqual(value);
+      expect(interval.getIntervalLo(0)).toBe(lo);
+      expect(interval.getIntervalHi(0)).toBe(hi);
+    }
+  });
+
   it("decodes every INTERVAL unit and rejects one the protocol does not define", () => {
     for (const unit of Object.values(QWP_INTERVAL_UNIT)) {
       const message = resultBatchMessage(intervalAndNullBatch(3, unit));
