@@ -5851,6 +5851,29 @@ describe("QwpEgressSession query details", () => {
       await session.close();
     });
 
+    it("reports the account on the error of a query cancelled as its result ends", async () => {
+      // The server had ended the result before it read the CANCEL, so the
+      // client makes the error. It carries the account RESULT_END reported, as
+      // the QUERY_ERROR of a server that honoured the CANCEL does.
+      const { connection, session } = await openSession();
+      const query = await session.query("select * from x", {
+        serviceAccount: "sa",
+      });
+      await query.cancel();
+      connection.serviceAccountReport = "sa";
+      connection.receive(firstResultBatch(query.requestId));
+      connection.receive(resultEnd(query.requestId));
+      const error = await query.completion.catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(QwpEgressQueryError);
+      expect(error).toMatchObject({
+        status: QWP_STATUS.CANCELLED,
+        position: undefined,
+        serviceAccount: "sa",
+      });
+      expect(session.serviceAccount).toBe("sa");
+      await session.close();
+    });
+
     it("runs a query as the account its options name", async () => {
       const { connection, session } = await openSession();
       session.setServiceAccount("sa");

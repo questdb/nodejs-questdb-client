@@ -24,6 +24,7 @@ import {
   QwpExecDoneMessage,
   type QwpNegotiatedEgressCompression,
   QwpProtocolError,
+  type QwpQueryErrorMessage,
   QwpResultBatch,
   QwpResultBatchDecoder,
   type QwpResultBatchMessage,
@@ -381,8 +382,10 @@ const SERVICE_ACCOUNT_VERSION = 3;
 /**
  * Matches SQL that may be an ASSUME SERVICE ACCOUNT statement, the only one
  * after which a connection runs as a service account that no request named and
- * the connection did not open as. SQL that merely holds the word matches too:
- * the session then takes the account for a chosen one, which only a server that
+ * the connection did not open as. It ends with EXEC_DONE or QUERY_ERROR, so
+ * the SQL of a result is skipped. A statement or a failed query that merely
+ * holds the word matches too, and so does an ASSUME the server refused: the
+ * session then takes the account for a chosen one, which only a server that
  * reads its name runs a query as.
  */
 const MAY_ASSUME_SERVICE_ACCOUNT = /\bassume\b/i;
@@ -551,8 +554,8 @@ export class QwpEgressQueryError extends Error {
      * Where the error lies: `QWP_ERROR_SOURCE.VARIABLES` when it lies in the
      * variables the query declared with `variables`, and `position` then
      * indexes into their text rather than into the SQL, `QWP_ERROR_SOURCE.SQL`
-     * otherwise. Present when the query declared variables, unless the server
-     * rejected the request before reading it.
+     * otherwise. Present when the query declared variables and the server
+     * reported the error, unless it rejected the request before reading it.
      */
     readonly errorSource?: QwpErrorSource,
   ) {
@@ -1032,12 +1035,15 @@ export class QwpEgressQuery implements AsyncIterable<QwpResultBatch> {
    * @internal The error reporting an application cancel for a result whose
    * stream ended after rows had been withheld: the server finished before it
    * acted on the CANCEL, but the consumer did not receive the whole result.
+   * Carries the service account the stream's last frame reported, if any.
    */
-  cancelledError(): QwpEgressQueryError {
+  cancelledError(serviceAccount?: string): QwpEgressQueryError {
     return new QwpEgressQueryError(
       this.requestId,
       QWP_STATUS.CANCELLED,
       `QWP query was cancelled before its result completed [requestId=${this.requestId}]`,
+      undefined,
+      serviceAccount,
     );
   }
 
@@ -1220,7 +1226,7 @@ export class QwpEgressQuery implements AsyncIterable<QwpResultBatch> {
         // done: it has taken effect.
         this.fail(
           this.cancelledByApplication
-            ? this.cancelledError()
+            ? this.cancelledError(completion.serviceAccount)
             : this.timeoutError(),
         );
         return;
@@ -1704,6 +1710,10 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * connection, because the cookie of a `bootstrapQwpBrowserSession()` call
    * opened it as that account. A session that read such an account from a newer
    * server thus keeps running its queries after failing over to an older one.
+   * The exception is an account first reported by a statement or a failed query
+   * whose text holds the word ASSUME, such as an `ASSUME SERVICE ACCOUNT` the
+   * server refused: the session cannot tell whether that query assumed it, and
+   * treats it as set until {@link setServiceAccount} is called with null.
    */
   get serviceAccount(): string | null {
     return this.currentServiceAccount;
@@ -2381,7 +2391,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
             }
             case "result-end": {
               const query = this.requireActive(message.requestId);
-              this.adoptServiceAccount(message.serviceAccount);
+              this.adoptServiceAccount(message);
               await query.finish(message);
               this.clearCancelDrain(message.requestId);
               this.acceptReconnectingTerminal(message.requestId);
@@ -2390,7 +2400,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
             }
             case "exec-done": {
               const query = this.requireActive(message.requestId);
-              this.adoptServiceAccount(message.serviceAccount);
+              this.adoptServiceAccount(message);
               await query.finish(message);
               this.clearCancelDrain(message.requestId);
               this.acceptReconnectingTerminal(message.requestId);
@@ -2399,7 +2409,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
             }
             case "query-error": {
               const query = this.requireActive(message.requestId);
-              this.adoptServiceAccount(message.serviceAccount);
+              this.adoptServiceAccount(message);
               await query.finishError(
                 new QwpEgressQueryError(
                   message.requestId,
@@ -2460,18 +2470,23 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * the query took its account has overtaken: that call is the newer choice,
    * and the next query names it.
    */
-  private adoptServiceAccount(reported: string | undefined): void {
+  private adoptServiceAccount(
+    message: QwpQueryCompletion | QwpQueryErrorMessage,
+  ): void {
+    const reported = message.serviceAccount;
     const request = this.activeRequest;
     if (reported === undefined || !request) return;
     if (request.serviceAccountEpoch !== this.serviceAccountEpoch) return;
     this.currentServiceAccount = reported === "" ? null : reported;
     // A request that names no account runs as the one its connection opened
-    // as, and reports that one unless it assumes another itself. Reports of the
-    // user, the usual ones, need no look at the SQL, which may be long.
+    // as, and reports that one unless it assumes another itself, which a query
+    // that ends with a result does not. Reports of the user, the usual ones,
+    // need no look at the SQL either, which may be long.
     this.accountFromConnection =
       reported !== "" &&
       (request.serviceAccount === null
-        ? !MAY_ASSUME_SERVICE_ACCOUNT.test(request.sql)
+        ? message.kind === "result-end" ||
+          !MAY_ASSUME_SERVICE_ACCOUNT.test(request.sql)
         : request.accountFromConnection && reported === request.serviceAccount);
   }
 

@@ -293,8 +293,10 @@ credential.
 - QuestDB accepts the credential only from a listed origin; a page served from
   QuestDB's own origin must be listed too, or keep using session cookies. It
   creates no session and ignores cookies on these upgrades, so the connection
-  runs as the credential's own principal; `serviceAccount` assumption is not
-  available this way.
+  opens as the credential's own principal: `sessionBootstrap.serviceAccount` has
+  no counterpart here, and a sender writes as that principal. Queries can still
+  run as a service account; see the
+  [QWP guide](https://github.com/questdb/nodejs-questdb-client/blob/main/QWP.md#service-accounts).
 - QuestDB never selects the credential as the connection's subprotocol. The
   client treats a server that does as defective and closes the connection
   without retrying or trying another endpoint.

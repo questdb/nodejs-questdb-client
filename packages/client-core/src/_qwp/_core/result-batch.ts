@@ -393,7 +393,10 @@ export class QwpResultColumnView {
     return layout.isNull(rowIndex) ? -1 : layout.denseIndex(rowIndex);
   }
 
-  /** Raw per-row NULL bitmap, without copying. Undefined means no NULLs. */
+  /**
+   * Raw per-row NULL bitmap, without copying. Undefined means no NULLs. A NULL
+   * column sends none: its bitmap is the client's own, with every bit set.
+   */
   nullBitmapBytes(): Uint8Array | undefined {
     return this.layout().nullBitmap;
   }
@@ -401,7 +404,8 @@ export class QwpResultColumnView {
   /**
    * Raw packed non-null values. Fixed-width values use QWP little-endian
    * layout; booleans are bit-packed and variable-width columns contain their
-   * uint32 offset table. SYMBOL returns undefined because IDs are varints.
+   * uint32 offset table. Undefined for a SYMBOL column, whose IDs are varints,
+   * and for a NULL column, which carries no values.
    */
   valuesBytes(): Uint8Array | undefined {
     return this.layout().values;

@@ -1117,9 +1117,11 @@ bearer token with a space or a non-ASCII character, fails without a retry.
 base64url-encoded, not encrypted, so use `wss:`. QuestDB accepts it only from a
 listed origin; a page served from QuestDB's own origin must be listed too, or
 keep using session bootstrap. QuestDB creates no session for the credential and
-runs the connection as the credential's own principal, so `serviceAccount`
-assumption is not available on this path. With authentication disabled, a listed origin needs
-no credential. QuestDB never selects the credential as the connection's
+ignores cookies on the upgrade, so the connection opens as the credential's own
+principal: `sessionBootstrap.serviceAccount` has no counterpart here, and a sender
+writes as that principal. Queries can still run as a service account; see
+[Service accounts](#service-accounts). With authentication disabled, a listed
+origin needs no credential. QuestDB never selects the credential as the connection's
 subprotocol; the client treats a server that does as defective, closes the
 connection, and neither retries nor tries another endpoint, because every node
 of a cluster normally runs the same build.
@@ -1557,8 +1559,10 @@ objects and its NULL-index, symbol-ID, array-offset, and Gorilla-timestamp scrat
 storage for later batches. Copy an individual byte view with `.slice()`, or call
 `batch.materialize()` inside the callback, when data must be retained.
 
-Raw fixed-width, NULL, VARCHAR/BINARY, and array data views point into the current
-decoded frame; Zstd results point into that batch's decompressed buffer. Accessors
+Raw fixed-width, null-bitmap, STRING/VARCHAR/BINARY, and array data views point into
+the current decoded frame; Zstd results point into that batch's decompressed buffer. A
+column of type NULL sends no data to point into: its `valuesBytes()` is undefined, and
+its `nullBitmapBytes()` is a bitmap of the client's own with every bit set. Accessors
 such as `getString()` and `get()` decode or construct only the requested cell. The
 callback is awaited before automatic credit is replenished, so the configured
 credit window bounds server read-ahead while application work is in progress.
@@ -2024,7 +2028,11 @@ const report = await session.query(sql, { serviceAccount: "reporting" });
   connection as, and one that runs as an account nobody set, which the session
   only read from its connection, because the cookie of a
   `bootstrapQwpBrowserSession()` call opened it as that account. So a browser
-  session keeps running its queries after it fails over to an older server.
+  session keeps running its queries after it fails over to an older server. The
+  exception is an account first reported by a statement or a failed query whose
+  text holds the word `ASSUME`, such as an `ASSUME SERVICE ACCOUNT` the server
+  refused: the session cannot tell whether that query assumed it, and treats it
+  as set until `setServiceAccount(null)`.
   After an `ASSUME` or `EXIT SERVICE ACCOUNT` statement on such a connection,
   these queries run as the account that statement left, not as the one they ask
   for: do not mix the statements with `setServiceAccount()` or the

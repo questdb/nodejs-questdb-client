@@ -417,8 +417,8 @@ export interface QwpNodeWebSocketOptions extends QwpWebSocketConnectOptions {
    * The highest QWP version to ask the server for, sent in the
    * `X-QWP-Max-Version` upgrade header. Ingress speaks only version 1. Queries
    * speak versions 1 and 3, and default to version 3,
-   * {@link QWP_EGRESS_MAX_VERSION}, whose results may carry INTERVAL and NULL
-   * columns.
+   * {@link QWP_EGRESS_MAX_VERSION}, whose results may carry INTERVAL, NULL and
+   * LONG128 columns.
    *
    * Neither side speaks version 2: QuestDB 9.4.0 to 9.4.2 and QuestDB
    * Enterprise 3.3.0 to 3.3.1 negotiate it for an earlier query wire format,

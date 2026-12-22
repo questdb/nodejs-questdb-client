@@ -9059,6 +9059,12 @@ describe("QWP egress reconnect and replay", () => {
           QWP_EGRESS_MESSAGE.EXEC_DONE,
         ],
         ["a failed query", "select nosuch", QWP_EGRESS_MESSAGE.QUERY_ERROR],
+        // No ASSUME SERVICE ACCOUNT ends with a result, whatever its SQL holds.
+        [
+          "a result whose SQL holds the word ASSUME",
+          "select 'assume' /* ASSUME service account other */",
+          QWP_EGRESS_MESSAGE.RESULT_END,
+        ],
       ] as const)(
         "replays a query as an account it only read from %s on an endpoint that cannot name it",
         async (_kind, sql, kind) => {
