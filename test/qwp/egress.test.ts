@@ -5763,6 +5763,52 @@ describe("QwpEgressSession query details", () => {
       connection.serviceAccountReport = "sa";
       connection.receive(execDone(query.requestId));
       await query.completion;
+
+      // Its report counts, too: the user may not assume the account set, and
+      // the session runs as the user again.
+      const refusing = session.query("select 2");
+      session.setServiceAccount("sb");
+      const refused = await refusing;
+      expect(
+        requestTail(connection.sent[1], refused.requestId, "select 2"),
+      ).toEqual(namingAccount("sb"));
+      connection.serviceAccountReport = "";
+      connection.receive(
+        queryError(refused.requestId, "refused", QWP_STATUS.SECURITY_ERROR),
+      );
+      await expect(refused.completion).rejects.toThrow("refused");
+      expect(session.serviceAccount).toBeNull();
+      await session.close();
+    });
+
+    it("keeps an account set while a query that names its own waits to start", async () => {
+      // The query chose its account when query() was called, so the account
+      // set since is the newer choice, as one set while a query runs is. The
+      // query still runs as the account it names, but its report must not make
+      // that the session's.
+      const { connection, session } = await openSession();
+      for (const [named, onWire] of [
+        ["sb", "sb"],
+        [null, ""],
+      ] as const) {
+        session.setServiceAccount("before");
+        const starting = session.query("select 1", { serviceAccount: named });
+        session.setServiceAccount("sa");
+        const query = await starting;
+        expect(
+          requestTail(connection.sent.at(-1)!, query.requestId, "select 1"),
+        ).toEqual(namingAccount(onWire));
+        connection.serviceAccountReport = onWire;
+        connection.receive(execDone(query.requestId));
+        await expect(query.completion).resolves.toMatchObject({
+          serviceAccount: onWire,
+        });
+        expect(session.serviceAccount, String(named)).toBe("sa");
+        connection.serviceAccountReport = "sa";
+        expect((await run(connection, session, "select 2")).tail).toEqual(
+          namingAccount("sa"),
+        );
+      }
       await session.close();
     });
 

@@ -1990,8 +1990,10 @@ const report = await session.query(sql, { serviceAccount: "reporting" });
   each query, before its `completion` settles: `session.serviceAccount` reads
   it, and a completion and a `QwpEgressQueryError` carry it as
   `serviceAccount`, where "" stands for the user. A `setServiceAccount()` call
-  made while a query runs is the newer choice: the account that query reports
-  does not replace it, and the next query names the account set.
+  made while a query runs, or after `query()` was called with a
+  `serviceAccount` option, is the newer choice: the account that query reports
+  does not replace it, and the next query names the account set. A query
+  without the option that still waits to start runs as the account set.
 - Null, for `setServiceAccount()` and for the `serviceAccount` query option,
   means the account the connection opened as. That is the user, unless a
   browser's `sessionBootstrap.serviceAccount` assumed a service account: its

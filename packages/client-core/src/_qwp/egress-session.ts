@@ -336,8 +336,10 @@ interface QwpReplayableQueryRequest {
   /** Null for the account the connection opened as. */
   readonly serviceAccount: string | null;
   /**
-   * The session's count of setServiceAccount() calls when the query started.
-   * A later call is newer than the account the query reports.
+   * The session's count of setServiceAccount() calls when the query took its
+   * account: when query() was called for one its options name, and when the
+   * query started otherwise. A later call is newer than the account the query
+   * reports.
    */
   readonly serviceAccountEpoch: number;
   /** Absent rather than empty when the query declares no variables. */
@@ -521,8 +523,8 @@ export class QwpEgressQueryError extends Error {
     /**
      * The service account the connection runs as after the failed query, ""
      * for the user the session authenticated as. The session takes it, unless
-     * a setServiceAccount() call made after the query started has replaced it,
-     * see {@link QwpEgressSession.serviceAccount}. Present when the server
+     * a newer setServiceAccount() call has replaced it, see
+     * {@link QwpEgressSession.serviceAccount}. Present when the server
      * reported it, as it does for a query of a version 3 connection; absent
      * when it rejected the request before reading it, which changes no
      * account. A query that names a service account the user may no longer
@@ -1508,9 +1510,9 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    */
   private currentServiceAccount: string | null = null;
   /**
-   * Counts setServiceAccount() calls. A query that started before the latest
-   * one ran under an older choice, so the account it reports does not replace
-   * the account the application set since.
+   * Counts setServiceAccount() calls. A query that took its account before the
+   * latest one ran under an older choice, so the account it reports does not
+   * replace the account the application set since.
    */
   private serviceAccountEpoch = 0;
   /**
@@ -1651,12 +1653,13 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * reports the account with the last frame of each query, before the query's
    * `completion` settles, and the session names it with each query, so it
    * holds across failover reconnects. A report does not undo a
-   * {@link setServiceAccount} call made after its query started: the account
-   * set then is the newer choice. A session whose connection opened as a
-   * service account reads that account once a query has reported it. On such
-   * a connection, `EXIT SERVICE ACCOUNT` lasts until the next query, which
-   * runs as the account the connection opened as again: only an `/exec`
-   * request can clear the cookie.
+   * {@link setServiceAccount} call made after its query started, or after
+   * `query()` was called with an account in its options: the account set then
+   * is the newer choice. A session whose connection opened as a service
+   * account reads that account once a query has reported it. On such a
+   * connection, `EXIT SERVICE ACCOUNT` lasts until the next query, which runs
+   * as the account the connection opened as again: only an `/exec` request can
+   * clear the cookie.
    *
    * This needs a server that speaks QWP version 3 and advertises QUERY_FLAGS.
    * On a connection to any other, `ASSUME SERVICE ACCOUNT` lasts only as long
@@ -1680,8 +1683,10 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * server checks the account with the next query: when the user may not
    * assume it, that query fails, and the session runs as the account its
    * connection opened as again. A query already sent is not affected, and the
-   * account it reports when it ends does not replace the one set here. See
-   * {@link QwpEgressSession.serviceAccount}.
+   * account it reports when it ends does not replace the one set here. A query
+   * that still waits to start runs as the account set here, unless its options
+   * name one of their own, whose report does not replace the one set here
+   * either. See {@link QwpEgressSession.serviceAccount}.
    *
    * @param serviceAccount name of the service account, sent verbatim; it must
    * not hold a lone UTF-16 surrogate
@@ -1779,6 +1784,10 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       options.serviceAccount === undefined
         ? undefined
         : validateQwpServiceAccount(options.serviceAccount);
+    // An account the options name is chosen here, though the query may still
+    // wait: a setServiceAccount() call made meanwhile is the newer choice, and
+    // the query's report must not undo it.
+    const serviceAccountEpochAtCall = this.serviceAccountEpoch;
     const variables = validateQwpVariables(options.variables);
     const start = this.beginQueryStart();
     try {
@@ -1844,7 +1853,10 @@ export class QwpEgressSession implements QwpEgressQueryControl {
         serviceAccountOption === undefined
           ? this.currentServiceAccount
           : serviceAccountOption,
-      serviceAccountEpoch: this.serviceAccountEpoch,
+      serviceAccountEpoch:
+        serviceAccountOption === undefined
+          ? this.serviceAccountEpoch
+          : serviceAccountEpochAtCall,
       variables,
       onFailoverReset: options.onFailoverReset,
     };
@@ -2407,8 +2419,8 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * the account the connection runs as after the query, before the query
    * settles: "" for the user. Undefined, when the frame carries none, changes
    * nothing, and so does a report that a setServiceAccount() call made after
-   * the query started has overtaken: that call is the newer choice, and the
-   * next query names it.
+   * the query took its account has overtaken: that call is the newer choice,
+   * and the next query names it.
    */
   private adoptServiceAccount(reported: string | undefined): void {
     if (reported === undefined) return;
