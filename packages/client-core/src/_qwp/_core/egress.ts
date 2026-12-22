@@ -596,9 +596,10 @@ export function decodeQwpEgressMessage(bytes: Uint8Array): QwpEgressMessage {
  *
  * The flags decide the trailers RESULT_END, EXEC_DONE and QUERY_ERROR end with
  * -- the row count, the statistics, the designated timestamp, the error
- * position and the service account -- which are read into the message and must
- * be the last bytes of the frame. Other messages do not depend on them, and
- * with no flags set this decodes as {@link decodeQwpEgressMessage} does.
+ * position, the service account and the error source -- which are read into the
+ * message and must be the last bytes of the frame. Other messages do not depend
+ * on them, and with no flags set this decodes as
+ * {@link decodeQwpEgressMessage} does.
  */
 export function decodeQwpEgressMessageWithQueryFlags(
   bytes: Uint8Array,

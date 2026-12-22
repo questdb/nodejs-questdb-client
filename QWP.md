@@ -1983,7 +1983,7 @@ const report = await session.query(sql, { serviceAccount: "reporting" });
   the grant was revoked or the account was dropped or disabled, that query
   fails with a `QwpEgressQueryError`, and the session runs as the account the
   connection opened as again: the user, or the service account of a browser's
-  `sessionBootstrap` cookie (see below). If the refused account is the one the
+  `qdbServiceAccount` cookie (see below). If the refused account is the one the
   connection opened as, each later query that names no account is refused
   too, as it asks for that account again.
 - The server reports the account the connection runs as with the last frame of
@@ -1996,28 +1996,39 @@ const report = await session.query(sql, { serviceAccount: "reporting" });
   without the option that still waits to start runs as the account set.
 - Null, for `setServiceAccount()` and for the `serviceAccount` query option,
   means the account the connection opened as. That is the user, unless a
-  browser's `sessionBootstrap.serviceAccount` assumed a service account: its
-  `qdbServiceAccount` cookie opens every connection as that account, and the
-  session reads it from the report of its first query. A WebSocket cannot
-  clear the cookie, as an `/exec` response does, so on such a connection
+  browser assumed a service account over REST, through
+  `sessionBootstrap.serviceAccount` or a `bootstrapQwpBrowserSession()` call of
+  its own: the `qdbServiceAccount` cookie opens every connection as that account,
+  and the session reads it from the report of its first query. A WebSocket
+  cannot clear the cookie, as an `/exec` response does, so on such a connection
   `EXIT SERVICE ACCOUNT` lasts until the next query.
 - A `QwpQueryLease` has `serviceAccount` and `setServiceAccount()` too. Every
   lease starts as the account its connection opened as: returning it discards
   the account a query or `setServiceAccount()` set. For a pool whose leases
   share one account, name it with the `serviceAccount` option of each query.
 - This needs a server that speaks QWP version 3 and advertises `QUERY_FLAGS`.
-  On a connection to an older server, `ASSUME SERVICE ACCOUNT` lasts as long as
-  the connection, and the session does not see it. A query that runs as a
-  service account, the session's or the one its `serviceAccount` option names,
-  rejects there with `QwpEgressServiceAccountUnsupportedError` before anything
-  is sent, rather than run as another account; one whose option is null runs as
-  the account the connection opened as. Failover treats a query that runs as a
-  service account as it treats a row window: one that would be replayed on such
-  an endpoint fails with that error instead. The account a browser's
-  `sessionBootstrap.serviceAccount` opens every connection as is the exception:
-  such a server runs the query as that account anyway, so a session that read
-  it from a newer server sends its queries there, and failover replays them,
-  without naming it.
+  An older server, or a newer one on a connection that asked for version 1, reads
+  and reports no account: every query runs as the account the connection runs as.
+  That is the one it opened as until an `ASSUME` or `EXIT SERVICE ACCOUNT`
+  statement changes it, for the rest of the connection. The session does not see
+  that change, and returning a lease does not undo it, so later leases of a
+  pooled connection run as that account too.
+- On such a connection, a query that runs as a service account, the session's or
+  the one its `serviceAccount` option names, rejects with
+  `QwpEgressServiceAccountUnsupportedError` before anything is sent, rather than
+  run as another account. Failover treats it as it treats a row window: one that
+  would be replayed on such an endpoint fails with that error instead.
+- A query that asks for the account the connection opened as is sent there, and
+  replayed by failover, without a name: one whose option is null, one that runs as
+  the account a browser's `sessionBootstrap.serviceAccount` opens every
+  connection as, and one that runs as an account nobody set, which the session
+  only read from its connection, because the cookie of a
+  `bootstrapQwpBrowserSession()` call opened it as that account. So a browser
+  session keeps running its queries after it fails over to an older server.
+  After an `ASSUME` or `EXIT SERVICE ACCOUNT` statement on such a connection,
+  these queries run as the account that statement left, not as the one they ask
+  for: do not mix the statements with `setServiceAccount()` or the
+  `serviceAccount` option there.
 
 ### Variables
 
@@ -2275,8 +2286,8 @@ exhaustion raises `QwpPoolAcquireTimeoutError`. Query handles are single-flight,
 but separate borrowed handles run concurrently. Returning a handle with an active
 query sends `CANCEL` and waits for the session's bounded cancellation drain; a
 connection that cannot drain is closed instead of being handed to another borrower.
-A service account a borrower assumed lasts for its lease, see
-[Service accounts](#service-accounts).
+A service account a borrower assumed lasts for its lease, on a server that
+speaks QWP version 3; see [Service accounts](#service-accounts).
 For a pooled query that accumulates consumed results, use a per-query reset callback:
 
 ```typescript

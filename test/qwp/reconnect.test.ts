@@ -9037,6 +9037,164 @@ describe("QWP egress reconnect and replay", () => {
         await session.close();
       });
 
+      /** The last frame of a statement, EXEC_DONE, or of a failed query. */
+      function ending(kind: number, requestId: bigint): Uint8Array {
+        const payload = new QwpByteWriter()
+          .writeUint8(kind)
+          .writeBigUint64(requestId);
+        if (kind === QWP_EGRESS_MESSAGE.QUERY_ERROR) {
+          payload.writeUint8(QWP_STATUS.PARSE_ERROR).writeUint16(0);
+        } else {
+          payload.writeUint8(0); // op type, or the final sequence
+          writeQwpVarint(payload, 0); // rows affected, or the total rows
+        }
+        return encodeQwpFrame(payload.toUint8Array());
+      }
+
+      it.each([
+        ["a result", "select 1", QWP_EGRESS_MESSAGE.RESULT_END],
+        [
+          "a statement",
+          "insert into t values (1)",
+          QWP_EGRESS_MESSAGE.EXEC_DONE,
+        ],
+        ["a failed query", "select nosuch", QWP_EGRESS_MESSAGE.QUERY_ERROR],
+      ] as const)(
+        "replays a query as an account it only read from %s on an endpoint that cannot name it",
+        async (_kind, sql, kind) => {
+          // The cookie of an application's own bootstrapQwpBrowserSession()
+          // call opens every connection as its service account, which the
+          // session learns from the report of its first query alone. The
+          // application chose no account for the session, and a version 1
+          // endpoint runs its queries as the cookie's, as it did before the
+          // session knew it.
+          const resets: bigint[] = [];
+          const { session, connections } = await failoverSession(
+            [FLAGS, FLAGS],
+            (requestId) => resets.push(requestId),
+            [v3, QWP_VERSION],
+          );
+          const [first, second] = connections as VersionedFakeConnection[];
+          first.serviceAccountReport = "svc";
+          const opening = await session.query(sql);
+          first.receive(ending(kind, opening.requestId));
+          await opening.completion.catch(() => undefined);
+          expect(session.serviceAccount).toBe("svc");
+          // A version 3 endpoint is sent the name, which it checks, and the
+          // account stays the connection's own.
+          const named = await session.query("select 2");
+          expect(first.sent[1]).toEqual(
+            naming(named.requestId, "select 2", "svc"),
+          );
+          first.receive(resultEnd(named.requestId));
+          await named.completion;
+
+          const query = await session.query("select 3");
+          first.drop();
+          await vi.waitFor(() => expect(second.sent).toHaveLength(1));
+          expect(second.sent[0]).toEqual(
+            encodeQwpQueryRequest({
+              requestId: query.requestId,
+              sql: "select 3",
+            }),
+          );
+          expect(resets).toEqual([query.requestId]);
+          second.receive(resultEnd(query.requestId));
+          await expect(query.completion).resolves.toMatchObject({
+            kind: "result-end",
+          });
+
+          const next = await session.query("select 4");
+          await vi.waitFor(() => expect(second.sent).toHaveLength(2));
+          expect(second.sent[1]).toEqual(
+            encodeQwpQueryRequest({
+              requestId: next.requestId,
+              sql: "select 4",
+            }),
+          );
+          second.receive(resultEnd(next.requestId));
+          await next.completion;
+          expect(session.serviceAccount).toBe("svc");
+
+          // Naming it is a choice, which such an endpoint cannot be held to.
+          await expect(
+            session.query("select 5", { serviceAccount: "svc" }),
+          ).rejects.toBeInstanceOf(QwpEgressServiceAccountUnsupportedError);
+          session.setServiceAccount("svc");
+          await expect(session.query("select 6")).rejects.toBeInstanceOf(
+            QwpEgressServiceAccountUnsupportedError,
+          );
+          expect(second.sent).toHaveLength(2);
+          await session.close();
+        },
+      );
+
+      it.each([
+        ["assumed in SQL", "ASSUME service account svc", undefined],
+        ["named by a query", "select 1", "svc"],
+      ] as const)(
+        "refuses an account %s on an endpoint that cannot name it",
+        async (_choice, sql, serviceAccount) => {
+          // The report reads the same as that of an account the connection
+          // opened as, but the replacement opens as the user.
+          const { session, connections } = await failoverSession(
+            [FLAGS, FLAGS],
+            undefined,
+            [v3, QWP_VERSION],
+          );
+          const [first, second] = connections as VersionedFakeConnection[];
+          first.serviceAccountReport = "svc";
+          const choosing = await session.query(sql, { serviceAccount });
+          first.receive(
+            ending(QWP_EGRESS_MESSAGE.EXEC_DONE, choosing.requestId),
+          );
+          await choosing.completion;
+          expect(session.serviceAccount).toBe("svc");
+          // Reports of the same account do not make it the connection's.
+          const same = await session.query("select 2");
+          first.receive(resultEnd(same.requestId));
+          await same.completion;
+
+          const query = await session.query("select 3");
+          first.drop();
+          await expect(query.completion).rejects.toBeInstanceOf(
+            QwpEgressServiceAccountUnsupportedError,
+          );
+          await expect(session.query("select 4")).rejects.toBeInstanceOf(
+            QwpEgressServiceAccountUnsupportedError,
+          );
+          expect(second.sent).toEqual([]);
+          await session.close();
+        },
+      );
+
+      it("refuses an account assumed in place of the one its connection opened as", async () => {
+        const { session, connections } = await failoverSession(
+          [FLAGS, FLAGS],
+          undefined,
+          [v3, QWP_VERSION],
+        );
+        const [first, second] = connections as VersionedFakeConnection[];
+        first.serviceAccountReport = "svc";
+        const opening = await session.query("select 1");
+        first.receive(resultEnd(opening.requestId));
+        await opening.completion;
+        first.serviceAccountReport = "analytics";
+        const assume = await session.query("assume service account analytics");
+        first.receive(ending(QWP_EGRESS_MESSAGE.EXEC_DONE, assume.requestId));
+        await assume.completion;
+        expect(session.serviceAccount).toBe("analytics");
+
+        const query = await session.query("select 2");
+        first.drop();
+        await expect(query.completion).rejects.toMatchObject({
+          name: "QwpEgressServiceAccountUnsupportedError",
+          serviceAccount: "analytics",
+        });
+        expect(second.sent).toEqual([]);
+        await session.close();
+      });
+
       it.each([
         ["a version 1 endpoint", [FLAGS, FLAGS], [v3, QWP_VERSION]],
         ["an endpoint without QUERY_FLAGS", [FLAGS, 0], [v3, v3]],

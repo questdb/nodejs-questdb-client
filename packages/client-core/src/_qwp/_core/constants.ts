@@ -239,7 +239,7 @@ export const QWP_QUERY_FLAG_OMIT_BINARY_VALUES = 0x100;
  * of a browser's upgrade names, checked the same way. A WebSocket cannot clear
  * that cookie, so on such a connection `EXIT SERVICE ACCOUNT` lasts until the
  * next query that names no account. RESULT_END, EXEC_DONE and QUERY_ERROR then
- * end with `service_account` too, after the trailers of the other flags: the
+ * carry `service_account` too, after the trailers of the lower flag bits: the
  * account the connection runs as after the query, empty for the user, which
  * `ASSUME SERVICE ACCOUNT` and `EXIT SERVICE ACCOUNT` change, and the server
  * when the user can no longer assume the account. A QUERY_ERROR the server
