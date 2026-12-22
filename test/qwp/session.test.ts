@@ -2002,25 +2002,33 @@ describe("QWP WebSocket adapters", () => {
     },
   );
 
-  it("rejects a Node query server that answers with a version above the one asked for", async () => {
-    const socket = new FakeWebSocket();
-    const connecting = connectQwpNodeEgress({
-      url: "ws://localhost:9000/read/v1",
-      reconnect: false,
-      webSocketFactory: (_url, options) => {
-        options.onUpgrade({ "x-qwp-version": "4" });
-        return asQwpSocket(socket);
-      },
-    });
-    socket.open();
+  it.each([
+    { maxVersion: undefined, clientMaxVersion: 3, serverVersion: 4 },
+    // a version the client speaks, but not one this connection asked for
+    { maxVersion: 1, clientMaxVersion: 1, serverVersion: 3 },
+  ])(
+    "rejects a Node query server that answers version $serverVersion to a request for $clientMaxVersion",
+    async ({ maxVersion, clientMaxVersion, serverVersion }) => {
+      const socket = new FakeWebSocket();
+      const connecting = connectQwpNodeEgress({
+        url: "ws://localhost:9000/read/v1",
+        reconnect: false,
+        ...(maxVersion === undefined ? {} : { maxVersion }),
+        webSocketFactory: (_url, options) => {
+          options.onUpgrade({ "x-qwp-version": String(serverVersion) });
+          return asQwpSocket(socket);
+        },
+      });
+      socket.open();
 
-    await expect(connecting).rejects.toMatchObject({
-      name: "QwpVersionMismatchError",
-      serverVersion: 4,
-      clientMaxVersion: 3,
-      message: "QWP server advertised unsupported version 4 [client max=3]",
-    } satisfies Partial<QwpVersionMismatchError>);
-  });
+      await expect(connecting).rejects.toMatchObject({
+        name: "QwpVersionMismatchError",
+        serverVersion,
+        clientMaxVersion,
+        message: `QWP server advertised unsupported version ${serverVersion} [client max=${clientMaxVersion}]`,
+      } satisfies Partial<QwpVersionMismatchError>);
+    },
+  );
 
   it("refuses a Node query server that negotiates version 2 at the upgrade", async () => {
     // QuestDB 9.4.0 to 9.4.2 answer a request for version 3 with version 2,

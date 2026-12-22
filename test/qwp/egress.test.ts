@@ -2115,12 +2115,12 @@ describe("QWP result batch decoder", () => {
   }
 
   it.each([
-    ["DECIMAL64", QWP_COLUMN_TYPE.DECIMAL64, 8],
-    ["DECIMAL128", QWP_COLUMN_TYPE.DECIMAL128, 16],
-    ["DECIMAL256", QWP_COLUMN_TYPE.DECIMAL256, 32],
+    ["DECIMAL64", 8, QWP_COLUMN_TYPE.DECIMAL64],
+    ["DECIMAL128", 16, QWP_COLUMN_TYPE.DECIMAL128],
+    ["DECIMAL256", 32, QWP_COLUMN_TYPE.DECIMAL256],
   ] as const)(
     "decodes %s values as signed %i-byte integers",
-    (_, type, width) => {
+    (_, width, type) => {
       // Given: both ends of the range, small values of either sign, and values
       // whose lower words have their top bit set
       const bits = BigInt(width * 8);
@@ -5096,6 +5096,8 @@ describe("QwpEgressSession query details", () => {
       QWP_QUERY_FLAG_MAX_ROWS,
       QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
       QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
+      QWP_QUERY_FLAG_SERVICE_ACCOUNT,
+      QWP_QUERY_FLAG_VARIABLES,
     ];
     for (const bits of [capabilities, flags]) {
       let union = 0;
@@ -5124,6 +5126,22 @@ describe("QwpEgressSession query details", () => {
     expect(QWP_QUERY_FLAG_MAX_ROWS).toBe(0x40);
     expect(QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP).toBe(0x80);
     expect(QWP_QUERY_FLAG_OMIT_BINARY_VALUES).toBe(0x100);
+  });
+
+  it("pins the version 3 values to the server's", () => {
+    // QwpConstants and QwpEgressMsgKind in questdb/questdb#8693 use these
+    // values. The other tests build the frames they decode from the same
+    // constants, so a type code moved to an unused value and swapped error
+    // sources passed them all: the client would then refuse INTERVAL, NULL and
+    // STRING results, and point an error in the variables into the SQL.
+    expect(QWP_COLUMN_TYPE.INTERVAL).toBe(0x19);
+    expect(QWP_COLUMN_TYPE.NULL).toBe(0x1a);
+    expect(QWP_COLUMN_TYPE.STRING).toBe(0x1b);
+    expect(QWP_COLUMN_TYPE.LONG128).toBe(0x1c);
+    expect(QWP_INTERVAL_UNIT).toEqual({ RAW: 0, MICROS: 1, NANOS: 2 });
+    expect(QWP_ERROR_SOURCE).toEqual({ SQL: 0, VARIABLES: 1 });
+    expect(QWP_QUERY_FLAG_SERVICE_ACCOUNT).toBe(0x200);
+    expect(QWP_QUERY_FLAG_VARIABLES).toBe(0x400);
   });
 
   it("reports the row count and statistics on a result's completion", async () => {

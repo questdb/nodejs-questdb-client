@@ -1625,6 +1625,42 @@ describe("QWP egress codec", () => {
       ).toEqual([0x80, 0x08, 0x00]);
     });
 
+    it("writes and reads the length of a long account and of long variables as a varint", () => {
+      // Below 128 a varint is the length itself, which a single byte would pass
+      // for. A notebook's variables often take more.
+      for (const [length, varint] of [
+        [127, [0x7f]],
+        [128, [0x80, 0x01]],
+        [300, [0xac, 0x02]],
+        [16_384, [0x80, 0x80, 0x01]],
+      ] as const) {
+        const text = "v".repeat(length);
+        const bytes = [...varint, ...new Uint8Array(length).fill(0x76)];
+        expect(
+          afterBinds(
+            windowed(QWP_QUERY_FLAG_SERVICE_ACCOUNT, { serviceAccount: text }),
+          ),
+        ).toEqual([0x80, 0x04, ...bytes]);
+        expect(
+          afterBinds(windowed(QWP_QUERY_FLAG_VARIABLES, { variables: text })),
+        ).toEqual([0x80, 0x08, ...bytes]);
+        const reported = (writer: QwpByteWriter) =>
+          void writer.writeBytes(Uint8Array.from(bytes));
+        for (const frame of [
+          resultEnd(reported),
+          execDone(reported),
+          queryError(reported),
+        ]) {
+          expect(
+            decodeQwpEgressMessageWithQueryFlags(
+              frame,
+              QWP_QUERY_FLAG_SERVICE_ACCOUNT,
+            ),
+          ).toMatchObject({ serviceAccount: text });
+        }
+      }
+    });
+
     it("requires variables exactly when their flag is set", () => {
       // A flag without its text made the server read the end of the frame as
       // the variables; text without its flag would silently not be sent, and
