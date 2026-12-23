@@ -5874,6 +5874,44 @@ describe("QwpEgressSession query details", () => {
       await session.close();
     });
 
+    it("names the account set while a request waits for an earlier frame", async () => {
+      // Frames leave one after another. The CANCEL of the first query is still
+      // being written when the second starts, so its request has not been sent
+      // when the account is set, although nothing else holds it.
+      const { connection, session } = await openSession();
+      const left = await session.query("select 1");
+      left.completion.catch(() => undefined);
+      let finishCancel!: () => void;
+      connection.onSend = (payload) =>
+        payload[0] === QWP_EGRESS_MESSAGE.CANCEL
+          ? new Promise<void>((resolve) => {
+              finishCancel = resolve;
+            })
+          : Promise.resolve();
+      const leaving = left[Symbol.asyncIterator]().return!();
+      await vi.waitFor(() => expect(connection.sent).toHaveLength(2));
+      connection.receive(
+        queryError(left.requestId, "cancelled", QWP_STATUS.CANCELLED),
+      );
+      const starting = session.query("select 2");
+      // The query starts, and its request waits to be written.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      session.setServiceAccount("sa");
+      expect(connection.sent).toHaveLength(2);
+
+      finishCancel();
+      await leaving;
+      const query = await starting;
+      expect(
+        requestTail(connection.sent[2], query.requestId, "select 2"),
+      ).toEqual(namingAccount("sa"));
+      connection.serviceAccountReport = "sa";
+      connection.receive(execDone(query.requestId));
+      await query.completion;
+      expect(session.serviceAccount).toBe("sa");
+      await session.close();
+    });
+
     it("runs a query as the account its options name", async () => {
       const { connection, session } = await openSession();
       session.setServiceAccount("sa");

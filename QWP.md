@@ -1997,7 +1997,8 @@ const report = await session.query(sql, { serviceAccount: "reporting" });
   made while a query runs, or after `query()` was called with a
   `serviceAccount` option, is the newer choice: the account that query reports
   does not replace it, and the next query names the account set. A query
-  without the option that still waits to start runs as the account set.
+  without the option that has not been sent yet, because it waits for an
+  earlier one to drain or for a reconnect, runs as the account set.
 - Null, for `setServiceAccount()` and for the `serviceAccount` query option,
   means the account the connection opened as. That is the user, unless a
   browser assumed a service account over REST, through

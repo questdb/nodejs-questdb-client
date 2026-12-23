@@ -8462,13 +8462,14 @@ describe("QWP egress reconnect and replay", () => {
      * A session whose endpoints advertise `capabilities` and negotiate
      * `versions`, version 1 where it names none, and whose connections open
      * as `openingServiceAccount`, as a browser's sessionBootstrap cookie
-     * opens them.
+     * opens them. A replacement connects once `replacementReady` settles.
      */
     async function failoverSession(
       capabilities: readonly number[],
       onFailoverReset?: (requestId: bigint) => void,
       versions: readonly number[] = [],
       openingServiceAccount?: string,
+      replacementReady?: Promise<void>,
     ): Promise<{
       session: Awaited<ReturnType<typeof connectQwpEgressSession>>;
       connections: FakeConnection[];
@@ -8497,6 +8498,7 @@ describe("QWP egress reconnect and replay", () => {
           const index = opened++;
           const connection = connections[index];
           if (!connection) throw new Error("no connection available");
+          if (index > 0) await replacementReady;
           queueMicrotask(() =>
             connection.receive(
               serverInfo(
@@ -9007,6 +9009,236 @@ describe("QWP egress reconnect and replay", () => {
         });
         expect(session.serviceAccount).toBe("writer");
         await session.close();
+      });
+
+      describe("set during an outage", () => {
+        /**
+         * A session that names `before`, or the user, on a version 3 endpoint
+         * that drop() takes away. The replacement, of `version`, connects once
+         * connect() is called.
+         */
+        async function outage(version: number, before: string | null = null) {
+          let connect!: () => void;
+          const { session, connections, opened } = await failoverSession(
+            [FLAGS, FLAGS],
+            undefined,
+            [v3, version],
+            undefined,
+            new Promise<void>((resolve) => {
+              connect = resolve;
+            }),
+          );
+          const [first, second] = connections as VersionedFakeConnection[];
+          session.setServiceAccount(before);
+          /** Lets a query start, and a reconnect begin. */
+          const settle = () =>
+            new Promise<void>((resolve) => setTimeout(resolve, 0));
+          const drop = async () => {
+            first.drop();
+            await settle();
+            expect(opened()).toBe(2);
+          };
+          return { session, first, second, connect, settle, drop };
+        }
+
+        it.each([
+          ["a service account", null, "svc", "svc"],
+          ["the user", "svc", null, ""],
+        ] as const)(
+          "runs a query that waits for the reconnect as %s",
+          async (_kind, before, set, named) => {
+            // query() is still pending and nothing has been sent, as when a
+            // query waits for an earlier one to drain, so it runs as the
+            // account set last. It used to run as the one the session had
+            // when query() was called, while the session read the new one.
+            const { session, second, connect, settle, drop } = await outage(
+              v3,
+              before,
+            );
+            await drop();
+            const sql = "insert into t values (1)";
+            const starting = session.query(sql);
+            await settle();
+            session.setServiceAccount(set);
+            connect();
+            const query = await starting;
+            expect(second.sent).toEqual([naming(query.requestId, sql, named)]);
+            second.serviceAccountReport = named;
+            second.receive(resultEnd(query.requestId));
+            await expect(query.completion).resolves.toMatchObject({
+              serviceAccount: named,
+            });
+            expect(session.serviceAccount).toBe(set);
+            await session.close();
+          },
+        );
+
+        it("takes the report of a query that ran as the account set while it waited", async () => {
+          // The query names the newest choice, so nothing is newer than its
+          // report: the server refuses the account, and the session runs as
+          // the user.
+          const { session, second, connect, settle, drop } = await outage(v3);
+          await drop();
+          const starting = session.query("select 1");
+          await settle();
+          session.setServiceAccount("svc");
+          connect();
+          const query = await starting;
+          expect(second.sent).toEqual([
+            naming(query.requestId, "select 1", "svc"),
+          ]);
+          second.receive(
+            ending(QWP_EGRESS_MESSAGE.QUERY_ERROR, query.requestId),
+          );
+          await expect(query.completion).rejects.toBeInstanceOf(
+            QwpEgressQueryError,
+          );
+          expect(session.serviceAccount).toBeNull();
+          await session.close();
+        });
+
+        it("leaves a waiting query the account its options name", async () => {
+          const { session, second, connect, settle, drop } = await outage(v3);
+          await drop();
+          const starting = session.query("select 1", {
+            serviceAccount: "reporting",
+          });
+          await settle();
+          session.setServiceAccount("svc");
+          connect();
+          const query = await starting;
+          expect(second.sent).toEqual([
+            naming(query.requestId, "select 1", "reporting"),
+          ]);
+          second.serviceAccountReport = "reporting";
+          second.receive(resultEnd(query.requestId));
+          await query.completion;
+          expect(session.serviceAccount).toBe("svc");
+          await session.close();
+        });
+
+        it("replays a query already sent as the account it was sent as", async () => {
+          // The server may have run it as that account before the connection
+          // was lost, so its replay does not take another.
+          const { session, first, second, connect, drop } = await outage(
+            v3,
+            "analytics",
+          );
+          const query = await session.query("select 1");
+          const sent = naming(query.requestId, "select 1", "analytics");
+          expect(first.sent).toEqual([sent]);
+          await drop();
+          session.setServiceAccount("writer");
+          connect();
+          await vi.waitFor(() => expect(second.sent).toEqual([sent]));
+          second.serviceAccountReport = "analytics";
+          second.receive(resultEnd(query.requestId));
+          await query.completion;
+          expect(session.serviceAccount).toBe("writer");
+          await session.close();
+        });
+
+        it("sends a waiting query to an endpoint that cannot name the account given up", async () => {
+          const { session, second, connect, settle, drop } = await outage(
+            QWP_VERSION,
+            "svc",
+          );
+          await drop();
+          const starting = session.query("select 1");
+          await settle();
+          session.setServiceAccount(null);
+          connect();
+          const query = await starting;
+          expect(second.sent).toEqual([
+            encodeQwpQueryRequest({
+              requestId: query.requestId,
+              sql: "select 1",
+            }),
+          ]);
+          second.receive(resultEnd(query.requestId));
+          await expect(query.completion).resolves.toMatchObject({
+            kind: "result-end",
+          });
+          await session.close();
+        });
+
+        it("does not take the account set for the one its connection opened as", async () => {
+          // A version 1 endpoint is sent a query without a name when it runs
+          // as the account the session only read from its connection. The
+          // account set since is a choice, which such an endpoint cannot be
+          // held to: it would run the query as the cookie's.
+          const { session, first, second, connect, settle, drop } =
+            await outage(QWP_VERSION);
+          first.serviceAccountReport = "cookie";
+          const opening = await session.query("select 1");
+          first.receive(resultEnd(opening.requestId));
+          await opening.completion;
+          expect(session.serviceAccount).toBe("cookie");
+          await drop();
+          const starting = session.query("select 2");
+          await settle();
+          session.setServiceAccount("svc");
+          connect();
+          const query = await starting;
+          await expect(query.completion).rejects.toMatchObject({
+            name: "QwpEgressServiceAccountUnsupportedError",
+            serviceAccount: "svc",
+          });
+          expect(second.sent).toEqual([]);
+          await session.close();
+        });
+
+        it("withdraws a waiting query from an endpoint that cannot name the account set", async () => {
+          // The replacement is checked once it connects, and the request
+          // leaves a few turns later. Whenever the account is set in between,
+          // the query is withdrawn or has left as the user already: encoding
+          // it for an endpoint that cannot name its account would fail the
+          // whole session.
+          let withdrawn = 0;
+          let sent = 0;
+          for (let turns = 0; turns < 60; turns++) {
+            const { session, second, connect, settle, drop } =
+              await outage(QWP_VERSION);
+            await drop();
+            const starting = session.query("select 1");
+            await settle();
+            connect();
+            for (let turn = 0; turn < turns; turn++) await Promise.resolve();
+            session.setServiceAccount("svc");
+            const query = await starting;
+            const outcome = query.completion.catch((caught: unknown) => caught);
+            if (second.sent.length === 0) {
+              withdrawn++;
+              await expect(outcome).resolves.toBeInstanceOf(
+                QwpEgressServiceAccountUnsupportedError,
+              );
+            } else {
+              sent++;
+              expect(second.sent).toEqual([
+                encodeQwpQueryRequest({
+                  requestId: query.requestId,
+                  sql: "select 1",
+                }),
+              ]);
+              second.receive(resultEnd(query.requestId));
+              await expect(outcome).resolves.toMatchObject({
+                kind: "result-end",
+              });
+            }
+
+            // Either way the session goes on.
+            session.setServiceAccount(null);
+            const next = await session.query("select 2");
+            second.receive(resultEnd(next.requestId));
+            await expect(next.completion).resolves.toMatchObject({
+              kind: "result-end",
+            });
+            await session.close();
+          }
+          // The sweep covers both sides of the turn the request leaves in.
+          expect(withdrawn).toBeGreaterThan(0);
+          expect(sent).toBeGreaterThan(0);
+        });
       });
 
       it("replays a query as the account its connections open as on an endpoint that cannot name it", async () => {

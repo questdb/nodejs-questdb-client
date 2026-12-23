@@ -336,21 +336,31 @@ interface QwpReplayableQueryRequest {
   /** Absent rather than zero when no rows are skipped. */
   readonly skipRows?: number | bigint;
   readonly maxRows?: number | bigint;
-  /** Null for the account the connection opened as. */
-  readonly serviceAccount: string | null;
+  /**
+   * Null for the account the connection opened as. A setServiceAccount() call
+   * replaces an account taken from the session until the request is sent.
+   */
+  serviceAccount: string | null;
+  /** Whether the query's options name `serviceAccount`. */
+  readonly namesServiceAccount: boolean;
   /**
    * Whether the session only read `serviceAccount` from its connection, see
    * QwpEgressSession.accountFromConnection. Never for an account the query's
    * options name.
    */
-  readonly accountFromConnection: boolean;
+  accountFromConnection: boolean;
   /**
    * The session's count of setServiceAccount() calls when the query took its
-   * account: when query() was called for one its options name, and when the
-   * query started otherwise. A later call is newer than the account the query
-   * reports.
+   * account: when query() was called for one its options name, and up to when
+   * the request was sent otherwise. A later call is newer than the account the
+   * query reports.
    */
-  readonly serviceAccountEpoch: number;
+  serviceAccountEpoch: number;
+  /**
+   * Set when the request is first encoded to be sent. A replay sends it again
+   * as the account it had then.
+   */
+  sent: boolean;
   /** Absent rather than empty when the query declares no variables. */
   readonly variables?: string;
   readonly onFailoverReset?: QwpEgressQueryOptions["onFailoverReset"];
@@ -1687,7 +1697,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * reports the account with the last frame of each query, before the query's
    * `completion` settles, and the session names it with each query, so it
    * holds across failover reconnects. A report does not undo a
-   * {@link setServiceAccount} call made after its query started, or after
+   * {@link setServiceAccount} call made after its query was sent, or after
    * `query()` was called with an account in its options: the account set then
    * is the newer choice. A session whose connection opened as a service
    * account reads that account once a query has reported it. On such a
@@ -1727,9 +1737,10 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * assume it, that query fails, and the session runs as the account its
    * connection opened as again. A query already sent is not affected, and the
    * account it reports when it ends does not replace the one set here. A query
-   * that still waits to start runs as the account set here, unless its options
-   * name one of their own, whose report does not replace the one set here
-   * either. See {@link QwpEgressSession.serviceAccount}.
+   * not sent yet, because it waits for an earlier one to drain or for a
+   * reconnect, runs as the account set here, unless its options name one of
+   * their own, whose report does not replace the one set here either. See
+   * {@link QwpEgressSession.serviceAccount}.
    *
    * @param serviceAccount name of the service account, sent verbatim; it must
    * not hold a lone UTF-16 surrogate
@@ -1738,6 +1749,15 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     this.currentServiceAccount = validateQwpServiceAccount(serviceAccount);
     this.accountFromConnection = false;
     this.serviceAccountEpoch++;
+    // A request not sent yet, one that a reconnect holds, took the session's
+    // account when its query started. Nothing has run as that account, so the
+    // request takes the newer one.
+    const request = this.activeRequest;
+    if (request && !request.sent && !request.namesServiceAccount) {
+      request.serviceAccount = this.currentServiceAccount;
+      request.accountFromConnection = false;
+      request.serviceAccountEpoch = this.serviceAccountEpoch;
+    }
   }
 
   /** Effective codec and level echoed by the server on the active endpoint. */
@@ -1897,12 +1917,14 @@ export class QwpEgressSession implements QwpEgressQueryControl {
         serviceAccountOption === undefined
           ? this.currentServiceAccount
           : serviceAccountOption,
+      namesServiceAccount: serviceAccountOption !== undefined,
       accountFromConnection:
         serviceAccountOption === undefined && this.accountFromConnection,
       serviceAccountEpoch:
         serviceAccountOption === undefined
           ? this.serviceAccountEpoch
           : serviceAccountEpochAtCall,
+      sent: false,
       variables,
       onFailoverReset: options.onFailoverReset,
     };
@@ -1918,8 +1940,8 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       // cannot read, and QwpEgressVariablesUnsupportedError for variables it
       // cannot read.
       sending = this.sendQueryRequest(
+        query,
         this.encodeQueryRequest(request, this.currentServerInfo!),
-        () => this.active !== query,
       );
     } catch (error) {
       this.clearActive(query);
@@ -2737,6 +2759,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
         `QWP egress replay references inactive request ID ${requestId}`,
       );
     }
+    request.sent = true;
     const payload = this.encodeQueryRequest(request, serverInfo);
     // Recorded synchronously with the encode above: every manual grant folded
     // into this request before now travels with the replay, so its own CREDIT
@@ -3077,25 +3100,48 @@ export class QwpEgressSession implements QwpEgressQueryControl {
   }
 
   /**
-   * Sends a QUERY_REQUEST, or drops it if its query has ended before it
-   * leaves -- its timeout expired while a reconnect held the request.
+   * Sends the query's QUERY_REQUEST, or drops it if the query has ended before
+   * it leaves -- its timeout expired while a reconnect held the request.
+   *
+   * The request is encoded again as it leaves, by the reconnecting transport
+   * or here, since its endpoint and its account may have changed while it
+   * waited.
    */
   private sendQueryRequest(
+    query: QwpEgressQuery,
     payload: Uint8Array,
-    withdrawn: () => boolean,
   ): Promise<void> {
     this.throwIfUnavailable();
     const sending = this.sendTail.then(async () => {
       this.throwIfUnavailable();
-      if (withdrawn()) return;
+      if (this.active !== query) return;
       if (this.connection instanceof QwpReconnectingEgressConnection) {
-        await this.connection.sendWithdrawable(payload, withdrawn);
-      } else {
-        await this.connection.send(payload);
+        await this.connection.sendWithdrawable(payload, () =>
+          this.withdrawnBeforeSending(query),
+        );
+      } else if (!this.withdrawnBeforeSending(query)) {
+        await this.connection.send(
+          this.encodeActiveQueryRequest(
+            this.currentServerInfo!,
+            query.requestId,
+          ),
+        );
       }
     });
     this.sendTail = sending.catch((error: unknown) => this.fail(error));
     return sending;
+  }
+
+  /**
+   * Whether the query's request is not to be sent after all: the query has
+   * ended, or the endpoint cannot run it as the account that a
+   * setServiceAccount() call gave it since the endpoint was checked. Asked in
+   * the same turn the request is encoded to be sent, so nothing changes in
+   * between, and the encoding does not fail the session over it.
+   */
+  private withdrawnBeforeSending(query: QwpEgressQuery): boolean {
+    this.withdrawUnreplayable(query, this.currentServerInfo!);
+    return this.active !== query;
   }
 
   private sendWhileActive(
