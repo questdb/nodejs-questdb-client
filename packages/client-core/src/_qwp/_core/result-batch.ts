@@ -1299,16 +1299,22 @@ function geohashLittleEndianValue(
 ): bigint {
   const width = Math.ceil(precisionBits / 8);
   const offset = denseIndex * width;
+  const top = offset + width - 1;
+  // Only the top byte holds padding, so masking it is enough. Dividing the
+  // padding out of the whole value, `% 2 ** precisionBits`, took most of the
+  // time in the V8 of Node 20 and 22, and made values of up to 20 bits slower
+  // to read than with a BigInt per byte.
+  const topBits = bytes[top] & (0xff >> (width * 8 - precisionBits));
   if (width <= 6) {
-    let value = 0;
-    for (let index = offset + width - 1; index >= offset; index--) {
+    let value = topBits;
+    for (let index = top - 1; index >= offset; index--) {
       value = value * 256 + bytes[index];
     }
-    return BigInt(value % 2 ** precisionBits);
+    return BigInt(value);
   }
   // 49 to 60 bits: the low four bytes, and the three or four above them.
-  let high = 0;
-  for (let index = offset + width - 1; index >= offset + 4; index--) {
+  let high = topBits;
+  for (let index = top - 1; index >= offset + 4; index--) {
     high = high * 256 + bytes[index];
   }
   const low =
@@ -1316,7 +1322,7 @@ function geohashLittleEndianValue(
     bytes[offset + 1] * 0x100 +
     bytes[offset + 2] * 0x10000 +
     bytes[offset + 3] * 0x1000000;
-  return (BigInt(high % 2 ** (precisionBits - 32)) << 32n) | BigInt(low);
+  return (BigInt(high) << 32n) | BigInt(low);
 }
 
 /**
