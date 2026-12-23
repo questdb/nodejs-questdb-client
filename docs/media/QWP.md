@@ -2073,10 +2073,10 @@ try {
 }
 ```
 
-- The server reads the variables for a query and for an INSERT of a query's
-  rows. Other statements, an INSERT of values among them, do not read them, as
-  over `/exec`. A DECLARE block of the query's own follows them, and can read
-  them.
+- The server reads the variables for a query, for an INSERT of a query's rows,
+  and for an EXPLAIN of either. Other statements, an INSERT of values among them,
+  do not read them, as over `/exec`. A DECLARE block of the query's own follows
+  them, and can read them.
 - A `QwpEgressQueryError` of a query that declares variables carries
   `errorSource`: `QWP_ERROR_SOURCE.VARIABLES` when the error lies in them, and
   `position`, with `errorPosition`, is then the UTF-16 offset into the

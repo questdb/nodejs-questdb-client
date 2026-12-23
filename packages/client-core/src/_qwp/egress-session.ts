@@ -295,8 +295,8 @@ export interface QwpEgressQueryOptions {
    * Variables the query declares outside its SQL text, as the `variables`
    * parameter of QuestDB's `/exec` does: the assignments of a DECLARE block
    * without the DECLARE keyword, such as `@lo := 10, @sym := 'BTC-USD'`. The
-   * server reads them as a DECLARE block that opens a query, or an INSERT of a
-   * query's rows; other statements do not read them. A
+   * server reads them as a DECLARE block that opens a query, an INSERT of a
+   * query's rows, or an EXPLAIN of either; other statements do not read them. A
    * {@link QwpEgressQueryError} for an error in them carries `errorSource`
    * `QWP_ERROR_SOURCE.VARIABLES`, and its `position`, with `errorPosition`,
    * is the UTF-16 offset into this text rather than into `sql`. Null,

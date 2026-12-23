@@ -254,15 +254,15 @@ export const QWP_QUERY_FLAG_SERVICE_ACCOUNT = 0x200;
  * its SQL text, the assignments of a DECLARE block without the DECLARE
  * keyword, such as `@lo := 10, @sym := 'BTC-USD'`, as the `variables`
  * parameter of QuestDB's `/exec` carries them. The server reads them as a
- * DECLARE block that opens a query, or an INSERT of a query's rows; other
- * statements do not read them. QUERY_ERROR then ends with `error_source:u8`,
- * after the trailers of the other flags: `QWP_ERROR_SOURCE.VARIABLES` when the
- * error lies in the variables, and its `position` is then the UTF-16 offset
- * into their text, `QWP_ERROR_SOURCE.SQL` otherwise. A QUERY_ERROR the server
- * sends without having read the request's flags ends with its message
- * instead. Set it only on a QWP version 3 connection to a server that
- * advertises QUERY_FLAGS: older servers would run the query without the
- * variables.
+ * DECLARE block that opens a query, an INSERT of a query's rows, or an EXPLAIN
+ * of either; other statements do not read them. QUERY_ERROR then ends with
+ * `error_source:u8`, after the trailers of the other flags:
+ * `QWP_ERROR_SOURCE.VARIABLES` when the error lies in the variables, and its
+ * `position` is then the UTF-16 offset into their text, `QWP_ERROR_SOURCE.SQL`
+ * otherwise. A QUERY_ERROR the server sends without having read the request's
+ * flags ends with its message instead. Set it only on a QWP version 3
+ * connection to a server that advertises QUERY_FLAGS: older servers would run
+ * the query without the variables.
  */
 export const QWP_QUERY_FLAG_VARIABLES = 0x400;
 /**
