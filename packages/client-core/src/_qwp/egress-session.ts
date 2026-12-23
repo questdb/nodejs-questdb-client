@@ -1693,10 +1693,13 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * change it, as does {@link setServiceAccount}. So does the server when the
    * user can no longer assume the account: the query that finds out fails,
    * and the session runs as the account its connection opened as again, the
-   * user unless a browser's cookie opened it as a service account. The server
-   * reports the account with the last frame of each query, before the query's
-   * `completion` settles, and the session names it with each query, so it
-   * holds across failover reconnects. A report does not undo a
+   * user unless a browser's cookie opened it as a service account. When the
+   * consumer of that query is already gone, released by its timeout or by
+   * leaving iteration, the failure would reach nobody, so the session keeps
+   * its account, and the next query that names the refused one fails instead.
+   * The server reports the account with the last frame of each query, before
+   * the query's `completion` settles, and the session names it with each
+   * query, so it holds across failover reconnects. A report does not undo a
    * {@link setServiceAccount} call made after its query was sent, or after
    * `query()` was called with an account in its options: the account set then
    * is the newer choice. A session whose connection opened as a service
@@ -2413,7 +2416,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
             }
             case "result-end": {
               const query = this.requireActive(message.requestId);
-              this.adoptServiceAccount(message);
+              this.adoptServiceAccount(query, message);
               await query.finish(message);
               this.clearCancelDrain(message.requestId);
               this.acceptReconnectingTerminal(message.requestId);
@@ -2422,7 +2425,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
             }
             case "exec-done": {
               const query = this.requireActive(message.requestId);
-              this.adoptServiceAccount(message);
+              this.adoptServiceAccount(query, message);
               await query.finish(message);
               this.clearCancelDrain(message.requestId);
               this.acceptReconnectingTerminal(message.requestId);
@@ -2431,7 +2434,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
             }
             case "query-error": {
               const query = this.requireActive(message.requestId);
-              this.adoptServiceAccount(message);
+              this.adoptServiceAccount(query, message);
               await query.finishError(
                 new QwpEgressQueryError(
                   message.requestId,
@@ -2493,12 +2496,26 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * and the next query names it.
    */
   private adoptServiceAccount(
+    query: QwpEgressQuery,
     message: QwpQueryCompletion | QwpQueryErrorMessage,
   ): void {
     const reported = message.serviceAccount;
     const request = this.activeRequest;
     if (reported === undefined || !request) return;
     if (request.serviceAccountEpoch !== this.serviceAccountEpoch) return;
+    // A failed query that reports another account than it named was refused the
+    // one it named. Its error says so, but no longer to a caller that has been
+    // released, whose next query would then run as the user without a word. The
+    // session keeps its account instead, so a query that names the refused one
+    // again is refused in turn, and its caller hears of it.
+    if (
+      message.kind === "query-error" &&
+      query.retired &&
+      request.serviceAccount !== null &&
+      reported !== request.serviceAccount
+    ) {
+      return;
+    }
     this.currentServiceAccount = reported === "" ? null : reported;
     // A request that names no account runs as the one its connection opened
     // as, and reports that one unless it assumes another itself, which a query

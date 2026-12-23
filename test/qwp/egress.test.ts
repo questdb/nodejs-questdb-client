@@ -5874,6 +5874,161 @@ describe("QwpEgressSession query details", () => {
       await session.close();
     });
 
+    it.each([
+      [
+        "a result",
+        "select 1",
+        { serviceAccount: "sa" },
+        null,
+        (requestId: bigint) => resultEnd(requestId, 0n),
+        "sa",
+      ],
+      [
+        "a cancelled query",
+        "select 1",
+        { serviceAccount: "sa" },
+        null,
+        (requestId: bigint) =>
+          queryError(requestId, "cancelled", QWP_STATUS.CANCELLED),
+        "sa",
+      ],
+      [
+        // of a connection that a browser's cookie opened as the account
+        "a cancelled query that names none",
+        "select 1",
+        {},
+        null,
+        (requestId: bigint) =>
+          queryError(requestId, "cancelled", QWP_STATUS.CANCELLED),
+        "sa",
+      ],
+      [
+        "an ASSUME",
+        "assume service account sa",
+        {},
+        null,
+        (requestId: bigint) => execDone(requestId),
+        "sa",
+      ],
+      [
+        "an EXIT",
+        "exit service account sa",
+        {},
+        "sa",
+        (requestId: bigint) => execDone(requestId),
+        null,
+      ],
+    ] as const)(
+      "takes the account %s reports once its consumer has left",
+      async (_kind, sql, options, before, end, after) => {
+        // Leaving iteration abandons the query while the server still runs it.
+        // The next query waits for it to drain, and runs as the account it
+        // leaves, whether or not anybody still reads its outcome.
+        const { connection, session } = await openSession();
+        session.setServiceAccount(before);
+        const left = await session.query(sql, options);
+        const outcome = left.completion.catch((caught: unknown) => caught);
+        await left[Symbol.asyncIterator]().return!();
+        await expect(outcome).resolves.toBeInstanceOf(
+          QwpEgressQueryAbandonedError,
+        );
+        expect(session.serviceAccount).toBe(before);
+
+        const starting = session.query("select 2");
+        connection.serviceAccountReport = after ?? "";
+        connection.receive(end(left.requestId));
+        const next = await starting;
+        expect(session.serviceAccount).toBe(after);
+        expect(
+          requestTail(connection.sent.at(-1)!, next.requestId, "select 2"),
+        ).toEqual(namingAccount(after ?? ""));
+        connection.receive(execDone(next.requestId));
+        await next.completion;
+        await session.close();
+      },
+    );
+
+    it.each(["leaving iteration", "its timeout"] as const)(
+      "reports a refused account with the next query when %s released the first",
+      async (released) => {
+        // The grant was revoked, and the query that finds out has no consumer
+        // left to tell. Taking the user's account it reports would run the
+        // next statement, an INSERT here, as the user without a word.
+        vi.useFakeTimers();
+        try {
+          const { connection, session } = await openSession();
+          const byTimeout = released === "its timeout";
+          session.setServiceAccount("sa");
+          const refused = await session.query(
+            "select 1",
+            byTimeout ? { timeoutMs: 25 } : {},
+          );
+          const outcome = refused.completion.catch((caught: unknown) => caught);
+          // The timeout releases its caller after the grace period.
+          if (byTimeout) await vi.advanceTimersByTimeAsync(25 + 5_000);
+          else await refused[Symbol.asyncIterator]().return!();
+          await expect(outcome).resolves.toBeInstanceOf(
+            byTimeout
+              ? QwpEgressQueryTimeoutError
+              : QwpEgressQueryAbandonedError,
+          );
+
+          const refusal = (requestId: bigint) =>
+            queryError(
+              requestId,
+              "User cannot assume service account",
+              QWP_STATUS.SECURITY_ERROR,
+            );
+          const sql = "insert into t values (1)";
+          const starting = session.query(sql);
+          connection.serviceAccountReport = "";
+          connection.receive(refusal(refused.requestId));
+          const next = await starting;
+          expect(session.serviceAccount).toBe("sa");
+          expect(
+            requestTail(connection.sent.at(-1)!, next.requestId, sql),
+          ).toEqual(namingAccount("sa"));
+          connection.receive(refusal(next.requestId));
+          await expect(next.completion).rejects.toMatchObject({
+            name: "QwpEgressQueryError",
+            status: QWP_STATUS.SECURITY_ERROR,
+            message: "User cannot assume service account",
+            serviceAccount: "",
+          });
+
+          // This refusal reached a caller, so the session runs as the user.
+          expect(session.serviceAccount).toBeNull();
+          expect((await run(connection, session, "select 2")).tail).toEqual(
+            namingAccount(""),
+          );
+          await session.close();
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it("keeps its account when a query refused another one has no consumer left", async () => {
+      // The refused account is the query's own, so the session goes on as the
+      // one it had, not as the user the server reports.
+      const { connection, session } = await openSession();
+      session.setServiceAccount("sa");
+      const refused = await session.query("select 1", { serviceAccount: "sb" });
+      refused.completion.catch(() => undefined);
+      await refused[Symbol.asyncIterator]().return!();
+      const starting = session.query("select 2");
+      connection.serviceAccountReport = "";
+      connection.receive(
+        queryError(refused.requestId, "refused", QWP_STATUS.SECURITY_ERROR),
+      );
+      const next = await starting;
+      expect(session.serviceAccount).toBe("sa");
+      expect(
+        requestTail(connection.sent.at(-1)!, next.requestId, "select 2"),
+      ).toEqual(namingAccount("sa"));
+      await session.close();
+    });
+
     it("names the account set while a request waits for an earlier frame", async () => {
       // Frames leave one after another. The CANCEL of the first query is still
       // being written when the second starts, so its request has not been sent

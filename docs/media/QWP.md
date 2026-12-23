@@ -1989,7 +1989,10 @@ const report = await session.query(sql, { serviceAccount: "reporting" });
   connection opened as again: the user, or the service account of a browser's
   `qdbServiceAccount` cookie (see below). If the refused account is the one the
   connection opened as, each later query that names no account is refused
-  too, as it asks for that account again.
+  too, as it asks for that account again. When the consumer of the refused
+  query is already gone, because it left iteration or the query's timeout
+  released it, the error would reach nobody: the session then keeps its account,
+  and the next query that names the refused one fails instead.
 - The server reports the account the connection runs as with the last frame of
   each query, before its `completion` settles: `session.serviceAccount` reads
   it, and a completion and a `QwpEgressQueryError` carry it as
