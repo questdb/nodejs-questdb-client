@@ -1797,8 +1797,9 @@ queries speak, 1 and 3.
   and `RAW` for the plain integers of the `lo:hi` range that slices arrays.
   TIMESTAMP and TIMESTAMP_NS bounds are both inclusive, but a RAW range includes
   `lo` and excludes `hi`: `arr[1:3]` takes the first two elements of `arr`. A bound
-  of -2^63 is NULL. Views read the bounds with `getIntervalLo()` and
-  `getIntervalHi()`.
+  of -2^63 is NULL, while a NULL interval is `null`. Views read the bounds with
+  `getIntervalLo()` and `getIntervalHi()`, which return `0n` for a NULL interval:
+  test for it with `isNull()`.
 - A NULL column, `QWP_COLUMN_TYPE.NULL`, is the type of an untyped NULL, such as
   `SELECT NULL`, the `NaN` literal, or a `CASE` whose every branch is NULL. Every
   value is `null`, and the column carries no data on the wire.
@@ -1806,7 +1807,8 @@ queries speak, 1 and 3.
   two halves of a 128-bit value as signed 64-bit `bigint`s, as
   `to_long128(low, high)` takes them. A value whose two halves are both -2^63 is
   `null`; one such half alone leaves a value. Views read the halves with
-  `getLong128Low()` and `getLong128High()`.
+  `getLong128Low()` and `getLong128High()`, which return `0n` for a NULL value:
+  test for it with `isNull()`.
 
 A server that speaks only version 1 fails a query whose result has a column of
 any of these types with a `QwpEgressQueryError`, as all servers did before

@@ -598,7 +598,10 @@ export class QwpResultColumnView {
       : layout.valuesView!.getBigUint64(dense * 16 + 8, true);
   }
 
-  /** Low half of a LONG128 value, signed. */
+  /**
+   * Low half of a LONG128 value, signed. Returns `0n` for a NULL cell: use
+   * {@link isNull} to tell it from a zero.
+   */
   getLong128Low(rowIndex: number): bigint {
     const { layout, dense } = this.valuePosition(
       rowIndex,
@@ -607,7 +610,10 @@ export class QwpResultColumnView {
     return dense < 0 ? 0n : layout.valuesView!.getBigInt64(dense * 16, true);
   }
 
-  /** High half of a LONG128 value, signed. */
+  /**
+   * High half of a LONG128 value, signed. Returns `0n` for a NULL cell: use
+   * {@link isNull} to tell it from a zero.
+   */
   getLong128High(rowIndex: number): bigint {
     const { layout, dense } = this.valuePosition(
       rowIndex,
@@ -656,7 +662,11 @@ export class QwpResultColumnView {
     );
   }
 
-  /** Lower bound of an INTERVAL value, in the column's {@link intervalUnit}. */
+  /**
+   * Lower bound of an INTERVAL value, in the column's {@link intervalUnit};
+   * -2^63 is a NULL bound. Returns `0n` for a NULL cell: use {@link isNull} to
+   * tell it from a bound of zero.
+   */
   getIntervalLo(rowIndex: number): bigint {
     const { layout, dense } = this.valuePosition(
       rowIndex,
@@ -667,7 +677,9 @@ export class QwpResultColumnView {
 
   /**
    * Upper bound of an INTERVAL value, in the column's {@link intervalUnit}:
-   * inclusive for TIMESTAMP and TIMESTAMP_NS bounds, exclusive for a RAW range.
+   * inclusive for TIMESTAMP and TIMESTAMP_NS bounds, exclusive for a RAW range;
+   * -2^63 is a NULL bound. Returns `0n` for a NULL cell: use {@link isNull} to
+   * tell it from a bound of zero.
    */
   getIntervalHi(rowIndex: number): bigint {
     const { layout, dense } = this.valuePosition(
