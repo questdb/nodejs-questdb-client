@@ -814,7 +814,16 @@ export class QwpEgressQuery implements AsyncIterable<QwpResultBatch> {
   private viewCallbackActive = false;
   // The deadline, then the grace period after it. One at a time.
   private timeoutTimer?: ReturnType<typeof setTimeout>;
-  readonly completion: Promise<QwpQueryCompletion>;
+  // Set once the consumer has heard how the query failed, or is bound to:
+  // iteration or awaitCompletion() has thrown the error, or the consumer has
+  // taken `completion`.
+  private failureHeard = false;
+  private onFailureHeard?: () => void;
+  /**
+   * @internal The promise behind {@link completion}, for the session to wait
+   * for: taking this one does not count as the consumer hearing of a failure.
+   */
+  readonly outcome: Promise<QwpQueryCompletion>;
   /** Settles, without rejecting, once the query reaches its outcome. */
   private readonly ended: Promise<void>;
 
@@ -829,14 +838,14 @@ export class QwpEgressQuery implements AsyncIterable<QwpResultBatch> {
   ) {
     let resolve!: (value: QwpQueryCompletion) => void;
     let reject!: (error: unknown) => void;
-    this.completion = new Promise<QwpQueryCompletion>((res, rej) => {
+    this.outcome = new Promise<QwpQueryCompletion>((res, rej) => {
       resolve = res;
       reject = rej;
     });
     // Consumers commonly use only `for await`; keep the parallel completion
     // rejection from becoming an unhandled promise while preserving
     // awaitability. The same handlers settle `ended`.
-    this.ended = this.completion.then(
+    this.ended = this.outcome.then(
       () => undefined,
       () => undefined,
     );
@@ -858,6 +867,33 @@ export class QwpEgressQuery implements AsyncIterable<QwpResultBatch> {
       : undefined;
   }
 
+  /**
+   * The query's outcome: resolves with the server's last message, or rejects
+   * with the error that ended the query, the one iteration throws. A rejection
+   * that nobody handles is not reported as unhandled.
+   */
+  get completion(): Promise<QwpQueryCompletion> {
+    this.hearFailure();
+    return this.outcome;
+  }
+
+  /**
+   * @internal Calls `callback` once the consumer hears how the query failed: at
+   * once if it has taken `completion` already, which is about to reject. Never,
+   * if it leaves without the error.
+   */
+  whenFailureHeard(callback: () => void): void {
+    if (this.failureHeard) callback();
+    else this.onFailureHeard = callback;
+  }
+
+  private hearFailure(): void {
+    this.failureHeard = true;
+    const heard = this.onFailureHeard;
+    this.onFailureHeard = undefined;
+    heard?.();
+  }
+
   [Symbol.asyncIterator](): AsyncIterator<QwpResultBatch> {
     if (this.viewHandler) {
       throw new Error(
@@ -870,7 +906,13 @@ export class QwpEgressQuery implements AsyncIterable<QwpResultBatch> {
       next: () => {
         const next = nextTail.then(async () => {
           await this.releaseDeliveredCredit();
-          const result = await iterator.next();
+          let result: IteratorResult<QwpQueuedResultBatch>;
+          try {
+            result = await iterator.next();
+          } catch (error) {
+            this.hearFailure();
+            throw error;
+          }
           if (result.done) return { value: undefined, done: true } as const;
           this.releaseBufferedBatches(1);
           this.deliveredCreditBytes = result.value.creditBytes;
@@ -979,6 +1021,7 @@ export class QwpEgressQuery implements AsyncIterable<QwpResultBatch> {
         },
         reject: (error) => {
           clearTimeout(timer);
+          this.hearFailure();
           reject(error);
         },
       };
@@ -1435,7 +1478,7 @@ function endedByTimeout(
   query: QwpEgressQuery,
 ): Promise<typeof QUERY_TIMED_OUT> {
   return new Promise((resolve) => {
-    query.completion.catch((error: unknown) => {
+    query.outcome.catch((error: unknown) => {
       if (error instanceof QwpEgressQueryTimeoutError) resolve(QUERY_TIMED_OUT);
     });
   });
@@ -1560,6 +1603,14 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * replace the account the application set since.
    */
   private serviceAccountEpoch = 0;
+  /**
+   * Set while the server has refused {@link currentServiceAccount} and no
+   * consumer has heard of it: until one does, queries go on naming the account,
+   * see {@link adoptServiceAccount}. The queries refused meanwhile share the
+   * object, so that a consumer that hears after the account has been settled
+   * does not settle a later refusal.
+   */
+  private unheardRefusal?: object;
   /**
    * The service account every connection of the session opens as, null for
    * the user it authenticates as: a browser's `sessionBootstrap.serviceAccount`,
@@ -1694,11 +1745,13 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * to every connection. `ASSUME SERVICE ACCOUNT` and `EXIT SERVICE ACCOUNT`
    * change it, as does {@link setServiceAccount}. So does the server when the
    * user can no longer assume the account: the query that finds out fails,
-   * and the session runs as the account its connection opened as again, the
-   * user unless a browser's cookie opened it as a service account. When the
-   * consumer of that query is already gone, released by its timeout or by
-   * leaving iteration, the failure would reach nobody, so the session keeps
-   * its account, and the next query that names the refused one fails instead.
+   * and once its consumer has the error, the session runs as the account its
+   * connection opened as again, the user unless a browser's cookie opened it
+   * as a service account. The consumer has the error once iteration or
+   * `awaitCompletion()` has thrown it, or once it has taken `completion`. One
+   * that leaves without it, or that the query's timeout has released, would
+   * not learn that later statements run as another account. The session then
+   * keeps its account, and the next query that names the refused one fails too.
    * The session also keeps its account when the server refuses one that a
    * query's options named. The server reports the account with the last frame
    * of each query, before the query's `completion` settles, and the session
@@ -1740,13 +1793,13 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * `ASSUME SERVICE ACCOUNT` does, or, with null or "", as the account their
    * connection opened as, usually the user the session authenticated as. The
    * server checks the account with the next query: when the user may not
-   * assume it, that query fails, and the session runs as the account its
-   * connection opened as again. A query already sent is not affected, and the
-   * account it reports when it ends does not replace the one set here. A query
-   * not sent yet, because it waits for an earlier one to drain or for a
-   * reconnect, runs as the account set here, unless its options name one of
-   * their own, whose report does not replace the one set here either. See
-   * {@link QwpEgressSession.serviceAccount}.
+   * assume it, that query fails, and once its consumer has the error, the
+   * session runs as the account its connection opened as again. A query already
+   * sent is not affected, and the account it reports when it ends does not
+   * replace the one set here. A query not sent yet, because it waits for an
+   * earlier one to drain or for a reconnect, runs as the account set here,
+   * unless its options name one of their own, whose report does not replace the
+   * one set here either. See {@link QwpEgressSession.serviceAccount}.
    *
    * @param serviceAccount name of the service account, sent verbatim; it must
    * not hold a lone UTF-16 surrogate
@@ -1754,6 +1807,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
   setServiceAccount(serviceAccount: string | null): void {
     this.currentServiceAccount = validateQwpServiceAccount(serviceAccount);
     this.accountFromConnection = false;
+    this.unheardRefusal = undefined;
     this.serviceAccountEpoch++;
     // A request not sent yet, one that a reconnect holds, took the session's
     // account when its query started. Nothing has run as that account, so the
@@ -1964,7 +2018,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       endedByTimeout(query),
     ]);
     if (outcome === QUERY_TIMED_OUT) {
-      await query.completion;
+      await query.outcome;
     } else if (outcome) {
       this.clearActive(query);
       query.fail(outcome.error);
@@ -2258,12 +2312,13 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * A service account the borrower assumed lasts for its borrow only: the
    * next borrower starts as the account the connection opened as. Runs once
    * the borrower's last query has ended, whose report could otherwise restore
-   * it. A server that reads no account keeps the one an ASSUME SERVICE ACCOUNT
-   * statement left on the connection, which the session never saw.
+   * it. The borrower may read that query's error later still, and the account
+   * set here is the newer choice, so a refusal does not reach the next
+   * borrower. A server that reads no account keeps the one an ASSUME SERVICE
+   * ACCOUNT statement left on the connection, which the session never saw.
    */
   private resetServiceAccountForPool(): true {
-    this.currentServiceAccount = null;
-    this.accountFromConnection = false;
+    this.setServiceAccount(null);
     return true;
   }
 
@@ -2496,7 +2551,8 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * settles: "" for the user. Undefined, when the frame carries none, changes
    * nothing, and so does a report that a setServiceAccount() call made after
    * the query took its account has overtaken: that call is the newer choice,
-   * and the next query names it.
+   * and the next query names it. A refusal changes the account only once the
+   * query's consumer has heard of it.
    */
   private adoptServiceAccount(
     query: QwpEgressQuery,
@@ -2507,20 +2563,29 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     if (reported === undefined || !request) return;
     if (request.serviceAccountEpoch !== this.serviceAccountEpoch) return;
     // A failed query that reports another account than it named was refused the
-    // one it named. The session still keeps its account in two cases. The
-    // query's options named the refused one: nobody asked for the session's,
-    // and the next query would run as the user in its place. Or the caller has
-    // been released: the error does not reach it, and its next query would run
-    // as the user without a word. A query that names the refused account again
-    // is refused in turn, and its caller hears of it.
+    // one it named. When its options named that one, the session's own was not
+    // refused, and stays. When it was the session's, it stays until a consumer
+    // has the error: one that was released, or that left without reading it,
+    // would not learn that its next statement runs as the user. The queries up
+    // to then name the refused account too, and are refused in turn.
     if (
       message.kind === "query-error" &&
-      (query.retired || request.namesServiceAccount) &&
       request.serviceAccount !== null &&
       reported !== request.serviceAccount
     ) {
+      if (query.retired || request.namesServiceAccount) return;
+      const refusal = (this.unheardRefusal ??= {});
+      query.whenFailureHeard(() => {
+        // Settled since: by a setServiceAccount() call, by a query that ran, or
+        // by another consumer that heard of the same refusal.
+        if (this.unheardRefusal !== refusal) return;
+        this.unheardRefusal = undefined;
+        this.currentServiceAccount = reported === "" ? null : reported;
+        this.accountFromConnection = false;
+      });
       return;
     }
+    this.unheardRefusal = undefined;
     this.currentServiceAccount = reported === "" ? null : reported;
     // A request that names no account runs as the one its connection opened
     // as, and reports that one unless it assumes another itself, which a query

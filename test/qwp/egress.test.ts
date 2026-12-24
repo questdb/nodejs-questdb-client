@@ -1,6 +1,8 @@
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { Readable } from "node:stream";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -61,6 +63,7 @@ import {
   writeQwpVarint,
 } from "../../packages/client-core/src/qwp";
 import type {
+  QwpEgressQuery,
   QwpEgressQueryOptions,
   QwpEgressViewCallbackControl,
   QwpIntervalUnit,
@@ -5643,6 +5646,14 @@ describe("QwpEgressSession query details", () => {
       return { tail, outcome };
     }
 
+    /** The end of a query whose service account the user may not assume. */
+    const refusal = (requestId: bigint): Uint8Array =>
+      queryError(
+        requestId,
+        "User cannot assume service account",
+        QWP_STATUS.SECURITY_ERROR,
+      );
+
     it("names the account with every query and takes the one each reports", async () => {
       // As ASSUME SERVICE ACCOUNT, EXIT SERVICE ACCOUNT and a revoked grant
       // leave the connection: the session takes the account a query reports
@@ -5675,13 +5686,7 @@ describe("QwpEgressSession query details", () => {
 
       // revoked: the query fails, and the connection runs as the user
       connection.serviceAccountReport = "";
-      const revoked = await run(connection, session, "select 3", (requestId) =>
-        queryError(
-          requestId,
-          "User cannot assume service account",
-          QWP_STATUS.SECURITY_ERROR,
-        ),
-      );
+      const revoked = await run(connection, session, "select 3", refusal);
       expect(revoked.tail).toEqual(namingAccount(UNICODE_ACCOUNT));
       expect(revoked.outcome).toBeInstanceOf(QwpEgressQueryError);
       expect(revoked.outcome).toMatchObject({
@@ -5973,12 +5978,6 @@ describe("QwpEgressSession query details", () => {
               : QwpEgressQueryAbandonedError,
           );
 
-          const refusal = (requestId: bigint) =>
-            queryError(
-              requestId,
-              "User cannot assume service account",
-              QWP_STATUS.SECURITY_ERROR,
-            );
           const sql = "insert into t values (1)";
           const starting = session.query(sql);
           connection.serviceAccountReport = "";
@@ -6008,6 +6007,153 @@ describe("QwpEgressSession query details", () => {
       },
     );
 
+    /** Runs a query that is refused the session's account, and leaves it unread. */
+    async function refuseUnread(
+      connection: VersionedFakeConnection,
+      session: QwpEgressSession,
+    ): Promise<QwpEgressQuery> {
+      const refused = await session.query("select 1");
+      connection.serviceAccountReport = "";
+      connection.receive(refusal(refused.requestId));
+      await vi.waitFor(() => expect(refused.isDone()).toBe(true));
+      return refused;
+    }
+
+    it.each<[string, (query: QwpEgressQuery) => unknown]>([
+      ["nobody consumes the query", () => undefined],
+      [
+        "its iterator is closed unread",
+        (query) => query[Symbol.asyncIterator]().return!(),
+      ],
+      [
+        "a stream over it is destroyed unread",
+        async (query) => {
+          const stream = Readable.from(query);
+          stream.destroy();
+          await once(stream, "close");
+        },
+      ],
+    ])("keeps a refused account when %s", async (_how, leave) => {
+      // The refusal has arrived, but its consumer leaves without it, and hears
+      // no more of it than one that left before. The session used to run the
+      // next statement, an INSERT here, as the user all the same.
+      const { connection, session } = await openSession();
+      session.setServiceAccount("sa");
+      await leave(await refuseUnread(connection, session));
+      expect(session.serviceAccount).toBe("sa");
+
+      const sql = "insert into t values (1)";
+      const next = await run(connection, session, sql, refusal);
+      expect(next.tail).toEqual(namingAccount("sa"));
+      expect(next.outcome).toMatchObject({
+        name: "QwpEgressQueryError",
+        status: QWP_STATUS.SECURITY_ERROR,
+        serviceAccount: "",
+      });
+
+      // This refusal reached a caller, so the session runs as the user.
+      expect(session.serviceAccount).toBeNull();
+      expect((await run(connection, session, "select 2")).tail).toEqual(
+        namingAccount(""),
+      );
+      await session.close();
+    });
+
+    it("keeps a refused account after a wait that ended before the refusal", async () => {
+      const { connection, session } = await openSession();
+      session.setServiceAccount("sa");
+      const refused = await session.query("select 1");
+      await expect(refused.awaitCompletion(1)).resolves.toBe(false);
+      connection.receive(refusal(refused.requestId));
+      await vi.waitFor(() => expect(refused.isDone()).toBe(true));
+      expect(session.serviceAccount).toBe("sa");
+      await session.close();
+    });
+
+    it.each<[string, (query: QwpEgressQuery) => Promise<unknown>]>([
+      ["iteration throws", (query) => query[Symbol.asyncIterator]().next()],
+      ["completion rejects", (query) => query.completion],
+      ["awaitCompletion() throws", (query) => query.awaitCompletion(60_000)],
+    ])("gives up a refused account once %s", async (_how, read) => {
+      // Whether the consumer already waits when the refusal arrives, or reads
+      // it later, the session runs as the user by the time it has the error.
+      for (const waiting of [true, false]) {
+        const { connection, session } = await openSession();
+        session.setServiceAccount("sa");
+        let reading: Promise<unknown>;
+        if (waiting) {
+          const refused = await session.query("select 1");
+          reading = read(refused);
+          connection.receive(refusal(refused.requestId));
+        } else {
+          const refused = await refuseUnread(connection, session);
+          expect(session.serviceAccount).toBe("sa");
+          reading = read(refused);
+        }
+        const heard = await reading.catch((error: unknown) => ({
+          error,
+          account: session.serviceAccount,
+        }));
+        expect(heard).toEqual({
+          error: expect.any(QwpEgressQueryError),
+          account: null,
+        });
+        expect((await run(connection, session, "select 2")).tail).toEqual(
+          namingAccount(""),
+        );
+        await session.close();
+      }
+    });
+
+    it("keeps a refused account until somebody asks a views query how it ended", async () => {
+      const { connection, session } = await openSession();
+      session.setServiceAccount("sa");
+      const refused = await session.queryViews("select 1", () => undefined);
+      connection.receive(refusal(refused.requestId));
+      await vi.waitFor(() => expect(refused.isDone()).toBe(true));
+      expect(session.serviceAccount).toBe("sa");
+
+      await expect(refused.completion).rejects.toBeInstanceOf(
+        QwpEgressQueryError,
+      );
+      expect(session.serviceAccount).toBeNull();
+      await session.close();
+    });
+
+    it("does not let a refusal read late undo what settled the account since", async () => {
+      const { connection, session } = await openSession();
+      const read = (refused: QwpEgressQuery) =>
+        expect(refused.completion).rejects.toBeInstanceOf(QwpEgressQueryError);
+
+      // The application chose the account again.
+      session.setServiceAccount("sa");
+      let refused = await refuseUnread(connection, session);
+      session.setServiceAccount("sa");
+      await read(refused);
+      expect(session.serviceAccount).toBe("sa");
+
+      // The server took the account after all.
+      refused = await refuseUnread(connection, session);
+      connection.serviceAccountReport = "sa";
+      await run(connection, session, "select 2");
+      await read(refused);
+      expect(session.serviceAccount).toBe("sa");
+
+      // The refusal was read from the next query, a statement assumed the
+      // account again, and that was refused too, which nobody has read yet.
+      refused = await refuseUnread(connection, session);
+      await run(connection, session, "select 2", refusal);
+      expect(session.serviceAccount).toBeNull();
+      connection.serviceAccountReport = "sa";
+      await run(connection, session, "assume service account sa");
+      const later = await refuseUnread(connection, session);
+      await read(refused);
+      expect(session.serviceAccount).toBe("sa");
+      await read(later);
+      expect(session.serviceAccount).toBeNull();
+      await session.close();
+    });
+
     it("keeps its account when a query refused another one has no consumer left", async () => {
       // The refused account is the query's own, so the session goes on as the
       // one it had, not as the user the server reports.
@@ -6035,12 +6181,6 @@ describe("QwpEgressSession query details", () => {
       // statement, an INSERT here, with the user's rights, although nothing
       // refused the session's account.
       const { connection, session } = await openSession();
-      const refusal = (requestId: bigint) =>
-        queryError(
-          requestId,
-          "User cannot assume service account",
-          QWP_STATUS.SECURITY_ERROR,
-        );
       session.setServiceAccount("sa");
       connection.serviceAccountReport = "";
       const refused = await run(connection, session, "select 1", refusal, {

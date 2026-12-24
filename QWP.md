@@ -1989,14 +1989,16 @@ const report = await session.query(sql, { serviceAccount: "reporting" });
   checks with each that the user may still assume it, as `/exec` checks the
   `qdbServiceAccount` cookie of every request. When the user may not, because
   the grant was revoked or the account was dropped or disabled, that query
-  fails with a `QwpEgressQueryError`, and the session runs as the account the
-  connection opened as again: the user, or the service account of a browser's
-  `qdbServiceAccount` cookie (see below). If the refused account is the one the
-  connection opened as, each later query that names no account is refused
-  too, as it asks for that account again. When the consumer of the refused
-  query is already gone, because it left iteration or the query's timeout
-  released it, the error would reach nobody: the session then keeps its account,
-  and the next query that names the refused one fails instead.
+  fails with a `QwpEgressQueryError`. Once its consumer has the error, the
+  session runs as the account the connection opened as again: the user, or the
+  service account of a browser's `qdbServiceAccount` cookie (see below). If the
+  refused account is the one the connection opened as, each later query that
+  names no account is refused too, as it asks for that account again.
+- The consumer has the error once iteration or `awaitCompletion()` has thrown
+  it, or once it has taken `completion`. One that leaves without it, such as a
+  stream destroyed before it was read, or that the query's timeout has released,
+  would not learn that later statements run as another account. The session then
+  keeps its account, and the next query that names the refused one fails too.
 - An account that a query's `serviceAccount` option names is that query's alone
   until the server accepts it. When the server refuses it, the query fails, and
   the session keeps the account it had: the next query without the option runs as
