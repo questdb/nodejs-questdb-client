@@ -17,6 +17,7 @@ import {
   assertUniformQwpEndpointScheme,
   createQwpFailoverConnectionFactory,
 } from "../../client-core/src/_qwp/_internal/failover";
+import { qwpBrowserBaseUrl } from "../../client-core/src/_qwp/_internal/browser-base-url";
 import { createQwpEgressFailoverConnectionFactory } from "../../client-core/src/_qwp/_internal/egress-routing";
 import {
   qwpCredentialUnavailable,
@@ -477,8 +478,8 @@ function redactedUrlText(url: URL): string {
 }
 
 function resolveHttpUrl(value: string | URL): URL {
-  const base = globalThis.location?.href;
-  const url = value instanceof URL ? new URL(value) : new URL(value, base);
+  const url =
+    value instanceof URL ? new URL(value) : new URL(value, qwpBrowserBaseUrl());
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new TypeError(
       `browser session bootstrap URL must use HTTP or HTTPS: ${redactedUrlText(url)}`,
@@ -512,9 +513,10 @@ const QWP_NEGOTIATION_PARAMS = [
 ] as const;
 
 function defaultBootstrapUrl(endpoint: string | URL): URL {
-  const base = globalThis.location?.href;
   const url =
-    endpoint instanceof URL ? new URL(endpoint) : new URL(endpoint, base);
+    endpoint instanceof URL
+      ? new URL(endpoint)
+      : new URL(endpoint, qwpBrowserBaseUrl());
   if (url.protocol === "ws:") url.protocol = "http:";
   else if (url.protocol === "wss:") url.protocol = "https:";
   else if (url.protocol !== "http:" && url.protocol !== "https:") {
@@ -975,7 +977,7 @@ function browserNegotiationUrl(
   const url =
     endpoint instanceof URL
       ? new URL(endpoint)
-      : new URL(endpoint, globalThis.location?.href);
+      : new URL(endpoint, qwpBrowserBaseUrl());
   url.searchParams.set(name, value);
   return url;
 }
@@ -1423,7 +1425,7 @@ function browserClusterEndpoint(
     endpoint,
     route,
     "QWP browser cluster URL",
-    globalThis.location?.href,
+    qwpBrowserBaseUrl(),
   );
 }
 

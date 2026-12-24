@@ -878,6 +878,79 @@ describe("QWP WebSocket adapters", () => {
     }
   });
 
+  it.each([
+    ["a page with a <base> element", "https://questdb.example/app/reports/"],
+    ["a srcdoc frame", "about:srcdoc"],
+  ])(
+    "resolves relative URLs in %s as the browser does",
+    async (_kind, pageUrl) => {
+      // new WebSocket() and fetch() resolve a URL against the document's base
+      // URL. The page's own URL is another one here, or resolves nothing.
+      vi.stubGlobal("location", { href: pageUrl });
+      vi.stubGlobal("document", { baseURI: "https://questdb.example/app/" });
+      try {
+        const withoutQuery = (url: string | URL) => {
+          const { origin, pathname } = new URL(url);
+          return origin + pathname;
+        };
+        for (const [connect, url] of [
+          [connectQwpBrowserEgress, "read/v1"],
+          [connectQwpBrowserIngress, "write/v4"],
+        ] as const) {
+          const requested: string[] = [];
+          await expect(
+            connect({
+              url,
+              reconnect: false,
+              sessionBootstrap: {
+                authentication: { type: "bearer", token: "rest-token" },
+                fetch: async (input) => {
+                  requested.push(withoutQuery(input));
+                  return new Response("{}", { status: 200 });
+                },
+              },
+              webSocketFactory: (endpoint) => {
+                requested.push(withoutQuery(endpoint));
+                throw new Error("the test needs no connection");
+              },
+            }),
+          ).rejects.toThrow("the test needs no connection");
+          expect(requested).toEqual([
+            "https://questdb.example/app/exec",
+            `https://questdb.example/app/${url}`,
+          ]);
+        }
+
+        let bootstrapUrl: string | undefined;
+        await bootstrapQwpBrowserSession({
+          url: "proxy/exec",
+          authentication: { type: "bearer", token: "rest-token" },
+          fetch: async (input) => {
+            bootstrapUrl = withoutQuery(input);
+            return new Response("{}", { status: 200 });
+          },
+        });
+        expect(bootstrapUrl).toBe("https://questdb.example/app/proxy/exec");
+
+        // The base decides the scheme too, which failover must not change.
+        expect(() =>
+          createQwpBrowserConnectionFactory({
+            url: "write/v4",
+            failoverUrls: ["ws://backup.example/write/v4"],
+          }),
+        ).toThrow(/uses 'ws' but the preferred endpoint uses 'wss'/);
+        // A cluster URL must be absolute, and the error names what it became.
+        await expect(
+          connectQwpBrowserClient({ cluster: { url: "write/v4" } }),
+        ).rejects.toThrow(
+          "QWP browser cluster URL must use WS or WSS: https://questdb.example/app/write/v4",
+        );
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it("includes a stalled browser bootstrap in the connection deadline", async () => {
     vi.useFakeTimers();
     try {
