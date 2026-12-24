@@ -6029,6 +6029,76 @@ describe("QwpEgressSession query details", () => {
       await session.close();
     });
 
+    it("keeps its account when a query is refused the one its options name", async () => {
+      // The caller hears of the refusal, which is about the query's account
+      // alone. Taking the user's, which the server reports, would run the next
+      // statement, an INSERT here, with the user's rights, although nothing
+      // refused the session's account.
+      const { connection, session } = await openSession();
+      const refusal = (requestId: bigint) =>
+        queryError(
+          requestId,
+          "User cannot assume service account",
+          QWP_STATUS.SECURITY_ERROR,
+        );
+      session.setServiceAccount("sa");
+      connection.serviceAccountReport = "";
+      const refused = await run(connection, session, "select 1", refusal, {
+        serviceAccount: "sb",
+      });
+      expect(refused.tail).toEqual(namingAccount("sb"));
+      expect(refused.outcome).toBeInstanceOf(QwpEgressQueryError);
+      expect(refused.outcome).toMatchObject({
+        status: QWP_STATUS.SECURITY_ERROR,
+        serviceAccount: "",
+      });
+      expect(session.serviceAccount).toBe("sa");
+      connection.serviceAccountReport = "sa";
+      expect(
+        (await run(connection, session, "insert into t values (1)")).tail,
+      ).toEqual(namingAccount("sa"));
+
+      // So does a query that names the session's own account. The next one that
+      // takes it from the session is refused in turn, and only then does the
+      // session run as the user.
+      connection.serviceAccountReport = "";
+      await run(connection, session, "select 2", refusal, {
+        serviceAccount: "sa",
+      });
+      expect(session.serviceAccount).toBe("sa");
+      const own = await run(connection, session, "select 3", refusal);
+      expect(own.tail).toEqual(namingAccount("sa"));
+      expect(own.outcome).toMatchObject({ status: QWP_STATUS.SECURITY_ERROR });
+      expect(session.serviceAccount).toBeNull();
+      await session.close();
+    });
+
+    it("runs as the account a failed query's options named unless it was refused", async () => {
+      // The server ran the query as that account, so the session goes on as it,
+      // as after a query that succeeds. Null is the account the connection
+      // opened as, the user here, which the server reports as "".
+      const { connection, session } = await openSession();
+      for (const [named, after] of [
+        ["sb", "sb"],
+        [null, null],
+      ] as const) {
+        session.setServiceAccount("sa");
+        connection.serviceAccountReport = named ?? "";
+        const failed = await run(
+          connection,
+          session,
+          "select nosuch",
+          (requestId) =>
+            queryError(requestId, "Invalid column", QWP_STATUS.PARSE_ERROR),
+          { serviceAccount: named },
+        );
+        expect(failed.tail).toEqual(namingAccount(named ?? ""));
+        expect(failed.outcome).toBeInstanceOf(QwpEgressQueryError);
+        expect(session.serviceAccount).toBe(after);
+      }
+      await session.close();
+    });
+
     it("names the account set while a request waits for an earlier frame", async () => {
       // Frames leave one after another. The CANCEL of the first query is still
       // being written when the second starts, so its request has not been sent

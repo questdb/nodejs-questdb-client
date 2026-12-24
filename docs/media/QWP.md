@@ -1995,6 +1995,11 @@ const report = await session.query(sql, { serviceAccount: "reporting" });
   query is already gone, because it left iteration or the query's timeout
   released it, the error would reach nobody: the session then keeps its account,
   and the next query that names the refused one fails instead.
+- An account that a query's `serviceAccount` option names is that query's alone
+  until the server accepts it. When the server refuses it, the query fails, and
+  the session keeps the account it had: the next query without the option runs as
+  that one. When the server accepts it, the session runs as it from then on, even
+  if the query fails for another reason.
 - The server reports the account the connection runs as with the last frame of
   each query, before its `completion` settles: `session.serviceAccount` reads
   it, and a completion and a `QwpEgressQueryError` carry it as
