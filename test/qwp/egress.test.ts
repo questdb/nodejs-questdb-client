@@ -6239,11 +6239,41 @@ describe("QwpEgressSession query details", () => {
       await session.close();
     });
 
-    it("names the account set while a request waits for an earlier frame", async () => {
-      // Frames leave one after another. The CANCEL of the first query is still
-      // being written when the second starts, so its request has not been sent
-      // when the account is set, although nothing else holds it.
+    it("takes the account a statement leaves whatever account its options name", async () => {
+      // An ASSUME or EXIT reports another account than the one it ran as, as a
+      // refused query does, but it succeeded, and the connection runs as the
+      // reported account.
       const { connection, session } = await openSession();
+      for (const [sql, after] of [
+        ["assume service account sc", "sc"],
+        ["exit service account sb", null],
+      ] as const) {
+        session.setServiceAccount("sa");
+        connection.serviceAccountReport = after ?? "";
+        const statement = await run(connection, session, sql, undefined, {
+          serviceAccount: "sb",
+        });
+        expect(statement.tail).toEqual(namingAccount("sb"));
+        expect(statement.outcome).toMatchObject({
+          kind: "exec-done",
+          serviceAccount: after ?? "",
+        });
+        expect(session.serviceAccount).toBe(after);
+        expect((await run(connection, session, "select 1")).tail).toEqual(
+          namingAccount(after ?? ""),
+        );
+      }
+      await session.close();
+    });
+
+    /**
+     * Starts "select 2" while the CANCEL of an earlier query is still being
+     * written. Frames leave one after another, so its request has not been
+     * sent when this returns, although nothing else holds it. `release()`
+     * lets the CANCEL finish.
+     */
+    async function startBehindCancel(version?: number) {
+      const { connection, session } = await openSession(DETAILS, version);
       const left = await session.query("select 1");
       left.completion.catch(() => undefined);
       let finishCancel!: () => void;
@@ -6259,13 +6289,20 @@ describe("QwpEgressSession query details", () => {
         queryError(left.requestId, "cancelled", QWP_STATUS.CANCELLED),
       );
       const starting = session.query("select 2");
-      // The query starts, and its request waits to be written.
       await new Promise((resolve) => setTimeout(resolve, 0));
-      session.setServiceAccount("sa");
       expect(connection.sent).toHaveLength(2);
+      const release = async () => {
+        finishCancel();
+        await leaving;
+      };
+      return { connection, session, starting, release };
+    }
 
-      finishCancel();
-      await leaving;
+    it("names the account set while a request waits for an earlier frame", async () => {
+      const { connection, session, starting, release } =
+        await startBehindCancel();
+      session.setServiceAccount("sa");
+      await release();
       const query = await starting;
       expect(
         requestTail(connection.sent[2], query.requestId, "select 2"),
@@ -6274,6 +6311,30 @@ describe("QwpEgressSession query details", () => {
       connection.receive(execDone(query.requestId));
       await query.completion;
       expect(session.serviceAccount).toBe("sa");
+      await session.close();
+    });
+
+    it("withdraws a waiting request whose endpoint cannot name the account set", async () => {
+      // The endpoint could run the query when it started, as the user, and
+      // cannot run it as the account set since. Only the query fails: encoding
+      // its request all the same would fail the session, which has no reconnect
+      // to recover with.
+      const { connection, session, starting, release } =
+        await startBehindCancel(QWP_VERSION);
+      session.setServiceAccount("sa");
+      await release();
+      const query = await starting;
+      await expect(query.completion).rejects.toMatchObject({
+        name: "QwpEgressServiceAccountUnsupportedError",
+        serviceAccount: "sa",
+      });
+      expect(connection.sent).toHaveLength(2);
+
+      session.setServiceAccount(null);
+      const next = await run(connection, session, "select 3");
+      expect(next.tail).toEqual([]);
+      expect(next.outcome).toMatchObject({ kind: "exec-done" });
+      expect(connection.closeCalls).toEqual([]);
       await session.close();
     });
 
@@ -6943,6 +7004,32 @@ describe("QWP version 3 result columns", () => {
         ),
       ).columns,
     );
+  });
+
+  it("clears the type details of the batch a reused view held before", () => {
+    // Column 2 is the INTERVAL of one batch and the DECIMAL64 of the other, in
+    // the same slot, so each view starts from what the other one left.
+    const batches = [
+      intervalAndNullBatch(3, QWP_INTERVAL_UNIT.NANOS),
+      typeDetailsBatch(3, VERSION_3_TYPE_DETAILS),
+    ].map(resultBatchMessage);
+    const units = [QWP_INTERVAL_UNIT.NANOS, undefined];
+    const scales = [undefined, 2];
+    const decoder = new QwpResultBatchDecoder();
+    let reused: unknown;
+    for (const index of [0, 1, 0]) {
+      decoder.resetQuerySchema();
+      const batch = decoder.decodeView(batches[index]);
+      const column = batch.column(2);
+      reused ??= column;
+      expect(column).toBe(reused);
+      expect(column.intervalUnit).toBe(units[index]);
+      expect(column.scale).toBe(scales[index]);
+      expect(batch.materialize().columns).toEqual(
+        new QwpResultBatchDecoder().decode(batches[index]).columns,
+      );
+      batch.release();
+    }
   });
 
   it("marks every row of a NULL column NULL at any batch size", () => {
