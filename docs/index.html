@@ -317,7 +317,8 @@ view with <code>.slice()</code> or call <code>batch.materialize()</code> inside 
 data. Tune the default four-slot pool with the session's <code>bufferPoolSize</code>.</p>
 <p>A query can also ask for what <code>/exec</code> reports besides the rows. With
 <code>errorPosition: true</code> a <code>QwpEgressQueryError</code> carries <code>position</code>, the offset into
-the SQL string the error points at; <code>stats: true</code> adds compile, execution and
+the SQL string the error points at, or into the query's <code>variables</code> when
+<code>errorSource</code> says the error lies there; <code>stats: true</code> adds compile, execution and
 client-wait times and JIT use to the completion as <code>stats</code>; <code>countRows: true</code>
 adds the size of the whole result as <code>rowCount</code>; and <code>designatedTimestamp: true</code>
 adds the index of the result's designated timestamp column as
@@ -329,6 +330,12 @@ advertises the <code>QUERY_DETAILS</code> capability, and <code>designatedTimest
 <code>omitBinaryValues</code> a QWP version 3 connection too; see
 <a href="media/QWP.md#error-positions-statistics-row-counts-and-paging">QWP.md</a> for how older
 servers are handled.</p>
+<p>On a server that speaks QWP version 3, <code>variables: &quot;@lo := 10, @sym := 'BTC-USD'&quot;</code>
+declares variables for a query outside its SQL text, as <code>/exec</code> does, and
+<code>serviceAccount: &quot;analytics&quot;</code> runs it as a service account. The session then goes
+on as that account, across failover too, as it does after
+<code>session.setServiceAccount()</code> or an <code>ASSUME SERVICE ACCOUNT</code> statement. See
+<a href="media/QWP.md#variables">variables</a> and <a href="media/QWP.md#service-accounts">service accounts</a>.</p>
 <p>Query results carry INTERVAL, NULL and LONG128 columns on a server that speaks
 QWP version 3, which both runtimes ask for. An INTERVAL value is
 <code>{ lo, hi, unit }</code>: two bounds in microseconds or nanoseconds, both inclusive,

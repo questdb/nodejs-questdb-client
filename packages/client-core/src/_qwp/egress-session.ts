@@ -192,15 +192,16 @@ export interface QwpEgressQueryOptions {
    */
   resetDictionary?: boolean;
   /**
-   * Ask the server where in the SQL text a query error points. A
-   * {@link QwpEgressQueryError} then carries `position`, the UTF-16 offset
-   * into `sql` -- a JavaScript string index -- and the bare message, without
-   * the `[n]` prefix, a position or an error number, that QuestDB otherwise
-   * adds. An error the SQL engine raises without a position of its own
-   * reports 0, the start of the text, as `/exec` does: a query timeout on the
-   * server, or a query cancelled there with `CANCEL QUERY`. Errors that do not
-   * come from the SQL engine, such as the cancellation `cancel()` sends, carry
-   * no position.
+   * Ask the server where in the query's text an error points. A
+   * {@link QwpEgressQueryError} then carries `position`, a UTF-16 offset -- a
+   * JavaScript string index -- into `sql`, or into `variables` when
+   * `errorSource` is `QWP_ERROR_SOURCE.VARIABLES`, and the bare message,
+   * without the `[n]` prefix, a position or an error number, that QuestDB
+   * otherwise adds. An error the SQL engine raises without a position of its
+   * own reports 0, the start of the text, as `/exec` does: a query timeout on
+   * the server, or a query cancelled there with `CANCEL QUERY`. Errors that do
+   * not come from the SQL engine, such as the cancellation `cancel()` sends,
+   * carry no position.
    *
    * Silently omitted, like `stats`, `countRows` and `designatedTimestamp`,
    * when the server does not advertise QUERY_DETAILS, so it is safe during a
@@ -543,11 +544,12 @@ export class QwpEgressQueryError extends Error {
     readonly status: number,
     message: string,
     /**
-     * UTF-16 offset into the query's SQL text the error points at: an index
-     * into the JavaScript string the query was issued with. Present when the
-     * query asked for it with `errorPosition` and the SQL engine raised the
-     * error, and 0 when the engine named no position, as for a query timeout
-     * on the server or `CANCEL QUERY`.
+     * UTF-16 offset the error points at: an index into the SQL string the
+     * query was issued with, or, when `errorSource` is
+     * `QWP_ERROR_SOURCE.VARIABLES`, into its `variables` string. Present when
+     * the query asked for it with `errorPosition` and the SQL engine raised
+     * the error, and 0 when the engine named no position, as for a query
+     * timeout on the server or `CANCEL QUERY`.
      */
     readonly position?: number,
     /**

@@ -127,13 +127,18 @@ query at a time.</p>
 <p>Use <code>queryViews()</code> instead of <code>query()</code> for reusable, allocation-conscious
 column and row views.</p>
 <p>Query options <code>errorPosition</code>, <code>stats</code>, <code>countRows</code> and <code>designatedTimestamp</code>
-report where an error points in the SQL string, the query's timings, the size
-of the whole result and its designated timestamp column; <code>skipRows</code> and
-<code>maxRows</code> read it one page at a time; and <code>omitBinaryValues</code> leaves the bytes
-of BINARY values out, as <code>/exec</code> does. They need a server
-that advertises the <code>QUERY_DETAILS</code> capability, and <code>designatedTimestamp</code>
-and <code>omitBinaryValues</code> a QWP version 3 connection too; see the
-<a href="https://github.com/questdb/nodejs-questdb-client/blob/main/QWP.md#error-positions-statistics-row-counts-and-paging">QWP guide</a>.</p>
+report where an error points in the SQL string or in the query's <code>variables</code>,
+the query's timings, the size of the whole result and its designated timestamp
+column; <code>skipRows</code> and <code>maxRows</code> read it one page at a time; and
+<code>omitBinaryValues</code> leaves the bytes of BINARY values out, as <code>/exec</code> does. They
+need a server that advertises the <code>QUERY_DETAILS</code> capability, and
+<code>designatedTimestamp</code> and <code>omitBinaryValues</code> a QWP version 3 connection too; see
+the <a href="https://github.com/questdb/nodejs-questdb-client/blob/main/QWP.md#error-positions-statistics-row-counts-and-paging">QWP guide</a>.</p>
+<p>On a server that speaks QWP version 3, <code>variables</code> declares variables outside the
+SQL text, as <code>/exec</code> does, and <code>serviceAccount</code> runs a query, and the session's
+queries after it, as a service account; see
+<a href="https://github.com/questdb/nodejs-questdb-client/blob/main/QWP.md#variables">variables</a> and
+<a href="https://github.com/questdb/nodejs-questdb-client/blob/main/QWP.md#service-accounts">service accounts</a>.</p>
 <h2 id="persistent-store-and-forward" class="tsd-anchor-link">Persistent store-and-forward<a href="#persistent-store-and-forward" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h2><p>Node.js can journal QWP frames to disk before sending them. The producer can
 continue accepting rows during a QuestDB outage and replay them in order after
 reconnection.</p>

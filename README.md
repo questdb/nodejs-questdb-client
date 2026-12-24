@@ -555,7 +555,8 @@ data. Tune the default four-slot pool with the session's `bufferPoolSize`.
 
 A query can also ask for what `/exec` reports besides the rows. With
 `errorPosition: true` a `QwpEgressQueryError` carries `position`, the offset into
-the SQL string the error points at; `stats: true` adds compile, execution and
+the SQL string the error points at, or into the query's `variables` when
+`errorSource` says the error lies there; `stats: true` adds compile, execution and
 client-wait times and JIT use to the completion as `stats`; `countRows: true`
 adds the size of the whole result as `rowCount`; and `designatedTimestamp: true`
 adds the index of the result's designated timestamp column as
@@ -567,6 +568,13 @@ advertises the `QUERY_DETAILS` capability, and `designatedTimestamp` and
 `omitBinaryValues` a QWP version 3 connection too; see
 [QWP.md](QWP.md#error-positions-statistics-row-counts-and-paging) for how older
 servers are handled.
+
+On a server that speaks QWP version 3, `variables: "@lo := 10, @sym := 'BTC-USD'"`
+declares variables for a query outside its SQL text, as `/exec` does, and
+`serviceAccount: "analytics"` runs it as a service account. The session then goes
+on as that account, across failover too, as it does after
+`session.setServiceAccount()` or an `ASSUME SERVICE ACCOUNT` statement. See
+[variables](QWP.md#variables) and [service accounts](QWP.md#service-accounts).
 
 Query results carry INTERVAL, NULL and LONG128 columns on a server that speaks
 QWP version 3, which both runtimes ask for. An INTERVAL value is

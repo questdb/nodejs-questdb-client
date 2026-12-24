@@ -184,8 +184,10 @@ export const QWP_QUERY_FLAG_RESET_DICTIONARY = 0x01;
 /**
  * `query_flags` bit: QUERY_ERROR carries the bare message, without the `[n]`
  * prefix of the baseline frame, and ends with `position:i32`, the UTF-16
- * offset into the SQL text the error points at, or -1. A request the server
- * rejects before reading its flags is still answered with the baseline frame.
+ * offset the error points at, or -1: into the SQL text, or into the variables
+ * when the `error_source` that QWP_QUERY_FLAG_VARIABLES appends says that the
+ * error lies there. A request the server rejects before reading its flags is
+ * still answered with the baseline frame.
  */
 export const QWP_QUERY_FLAG_ERROR_POSITION = 0x04;
 /**

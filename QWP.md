@@ -1842,7 +1842,7 @@ connection times out waiting for it, as it always has.
 ### Error positions, statistics, row counts and paging
 
 Per-query options ask QuestDB for what `/exec` reports besides the rows: where an
-error points in the SQL text, how long the query took, how many rows a result
+error points in the query's text, how long the query took, how many rows a result
 has while it is read one page at a time, and which of its columns is the
 designated timestamp. Another option leaves the bytes of BINARY values out, as
 `/exec` does. They need a server whose `SERVER_INFO` advertises the
@@ -1882,9 +1882,11 @@ try {
 - `errorPosition: true` makes a `QwpEgressQueryError` carry `position`, the UTF-16
   offset into the SQL text the error points at. That is an index into the
   JavaScript string the query was issued with, so `sql.slice(error.position)`
-  starts where the error does, whatever non-ASCII text precedes it. The message is
-  then bare, without the `[n]` prefix, a position or an error number, that QuestDB
-  otherwise puts in front of it. An error the SQL engine raises without a position
+  starts where the error does, whatever non-ASCII text precedes it. For a query
+  that declares [variables](#variables), check `errorSource` first: when it is
+  `QWP_ERROR_SOURCE.VARIABLES`, `position` indexes into their text instead. The
+  message is then bare, without the `[n]` prefix, a position or an error number,
+  that QuestDB otherwise puts in front of it. An error the SQL engine raises without a position
   of its own reports 0, the start of the text, as `/exec` does: a query timeout on
   the server and a query cancelled there with `CANCEL QUERY` are among them. An
   error that does not come from the SQL engine, such as a protocol error, a row

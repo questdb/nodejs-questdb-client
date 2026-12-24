@@ -155,12 +155,13 @@ export interface QwpQueryErrorMessage extends QwpFrameHeader {
   status: number;
   message: string;
   /**
-   * UTF-16 offset into the SQL text the error points at: an index into the
-   * JavaScript string the query was issued with. Present when the query asked
-   * for it (`QWP_QUERY_FLAG_ERROR_POSITION`) and the SQL engine raised the
-   * error, which it does not for a protocol error, a CANCEL the client sent or
-   * an oversized row. It is 0 when the engine named no position, as for a
-   * query timeout on the server or `CANCEL QUERY`.
+   * UTF-16 offset the error points at: an index into the SQL string the query
+   * was issued with, or, when `errorSource` is `QWP_ERROR_SOURCE.VARIABLES`,
+   * into its `variables` string. Present when the query asked for it
+   * (`QWP_QUERY_FLAG_ERROR_POSITION`) and the SQL engine raised the error,
+   * which it does not for a protocol error, a CANCEL the client sent or an
+   * oversized row. It is 0 when the engine named no position, as for a query
+   * timeout on the server or `CANCEL QUERY`.
    */
   position?: number;
   /**
