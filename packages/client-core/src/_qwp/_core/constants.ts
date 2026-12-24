@@ -1,6 +1,23 @@
 /** ASCII `QWP1`, represented as its little-endian uint32 value. */
 export const QWP_MAGIC = 0x31505751;
+/**
+ * The first QWP protocol version, and the only one ingress speaks. The query
+ * endpoint negotiates up to {@link QWP_EGRESS_MAX_VERSION}.
+ */
 export const QWP_VERSION = 1;
+/**
+ * The highest QWP version this client asks the query endpoint for. Version 3
+ * adds the INTERVAL, NULL and LONG128 result column types; a server that
+ * speaks only version 1 negotiates that, and fails a query whose result has a
+ * column of any of them. Version 3 also keeps STRING result columns apart
+ * from VARCHAR, and its schemas carry the precision of DECIMAL columns and the
+ * dimensions of array columns.
+ *
+ * The client does not speak version 2: QuestDB 9.4.0 to 9.4.2 and QuestDB
+ * Enterprise 3.3.0 to 3.3.1 negotiate it for an earlier query wire format,
+ * which the client would misread, so it fails to connect to them.
+ */
+export const QWP_EGRESS_MAX_VERSION = 3;
 export const QWP_HEADER_SIZE = 12;
 
 export const QWP_FLAG_DEFER_COMMIT = 0x01;
@@ -34,10 +51,51 @@ export const QWP_COLUMN_TYPE = {
   CHAR: 0x16,
   BINARY: 0x17,
   IPV4: 0x18,
+  /**
+   * Query results only, on a QWP version 3 connection: two int64 bounds in the
+   * unit of the column ({@link QWP_INTERVAL_UNIT}). TIMESTAMP and TIMESTAMP_NS
+   * bounds are both inclusive; a RAW `lo:hi` range excludes its upper bound.
+   */
+  INTERVAL: 0x19,
+  /**
+   * Query results only, on a QWP version 3 connection: the type of an untyped
+   * NULL, such as the `NULL` and `NaN` literals, whose every value is NULL.
+   * The column has no data on the wire.
+   */
+  NULL: 0x1a,
+  /**
+   * Query results only, on a QWP version 3 connection: QuestDB's UTF-16
+   * STRING type, as UTF-8 on the wire, in the layout of VARCHAR. A version 1
+   * connection sends STRING columns as VARCHAR.
+   */
+  STRING: 0x1b,
+  /**
+   * Query results only, on a QWP version 3 connection: a 128-bit value as two
+   * int64 halves, the low half first, in the layout of UUID. A value whose two
+   * halves are both -2^63 is NULL.
+   */
+  LONG128: 0x1c,
 } as const;
 
 export type QwpColumnType =
   (typeof QWP_COLUMN_TYPE)[keyof typeof QWP_COLUMN_TYPE];
+
+/** The unit of the bounds of an INTERVAL result column, as the wire names it. */
+export const QWP_INTERVAL_UNIT = {
+  /**
+   * Plain integers, the operands of the `lo:hi` range that slices arrays. The
+   * range includes `lo` and excludes `hi`, so `arr[1:3]` takes the first two
+   * elements of `arr`.
+   */
+  RAW: 0,
+  /** TIMESTAMP bounds: microseconds since the epoch, both inclusive. */
+  MICROS: 1,
+  /** TIMESTAMP_NS bounds: nanoseconds since the epoch, both inclusive. */
+  NANOS: 2,
+} as const;
+
+export type QwpIntervalUnit =
+  (typeof QWP_INTERVAL_UNIT)[keyof typeof QWP_INTERVAL_UNIT];
 
 export const QWP_ENCODING_UNCOMPRESSED = 0x00;
 export const QWP_ENCODING_GORILLA = 0x01;
@@ -93,8 +151,14 @@ export const QWP_EGRESS_CAPABILITY = {
   COMPRESSION: 0x00000004,
   /**
    * The server honours the query-details bits of `query_flags`: error
-   * positions, execution statistics, row counts and row windows. A server
-   * without it ignores those bits and answers with the baseline frames.
+   * positions, execution statistics, row counts and row windows, and, if it
+   * speaks QWP version 3, designated timestamps and BINARY values without
+   * their bytes. Those two came with version 3, after the capability: a
+   * server that advertises it but speaks only version 1 ignores their bits,
+   * and its version 1 SERVER_INFO looks like that of a newer server asked for
+   * version 1, so set them only when SERVER_INFO carries version 3. A server
+   * without the capability ignores every query-details bit and answers with
+   * the baseline frames.
    */
   QUERY_DETAILS: 0x00000010,
 } as const;
@@ -111,13 +175,19 @@ export const QWP_QUERY_FLAG_RESET_DICTIONARY = 0x01;
 // advertises capability 0x00000008. A flag that carries a field appends it
 // after `query_flags` in ascending order of the flag bits, so `timeout_ms`
 // goes ahead of `skip_rows` and `max_rows`.
-// The query-details bits below take effect only where SERVER_INFO advertises
-// QWP_EGRESS_CAPABILITY.QUERY_DETAILS.
+// The query-details bits below, ERROR_POSITION to OMIT_BINARY_VALUES, take
+// effect only where SERVER_INFO advertises QWP_EGRESS_CAPABILITY.QUERY_DETAILS,
+// and DESIGNATED_TIMESTAMP and OMIT_BINARY_VALUES only on a server that speaks
+// QWP version 3: set those two only where SERVER_INFO also carries it.
+// SERVICE_ACCOUNT and VARIABLES, the last two, are not query-details bits: they
+// need QUERY_FLAGS and version 3.
 /**
  * `query_flags` bit: QUERY_ERROR carries the bare message, without the `[n]`
  * prefix of the baseline frame, and ends with `position:i32`, the UTF-16
- * offset into the SQL text the error points at, or -1. A request the server
- * rejects before reading its flags is still answered with the baseline frame.
+ * offset the error points at, or -1: into the SQL text, or into the variables
+ * when the `error_source` that QWP_QUERY_FLAG_VARIABLES appends says that the
+ * error lies there. A request the server rejects before reading its flags is
+ * still answered with the baseline frame.
  */
 export const QWP_QUERY_FLAG_ERROR_POSITION = 0x04;
 /**
@@ -143,6 +213,77 @@ export const QWP_QUERY_FLAG_SKIP_ROWS = 0x20;
  * QWP_QUERY_FLAG_SKIP_ROWS is set too. Zero streams only the schema.
  */
 export const QWP_QUERY_FLAG_MAX_ROWS = 0x40;
+/**
+ * `query_flags` bit: RESULT_END ends with `designated_timestamp:i32`, after the
+ * statistics block when QWP_QUERY_FLAG_STATS is set too: the zero-based index
+ * of the result column that is the designated timestamp, or -1 when the
+ * result has none. Set it only on a QWP version 3 connection: a server that
+ * advertises QUERY_DETAILS but speaks only version 1 ignores it, and its
+ * RESULT_END then carries no such trailer.
+ */
+export const QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP = 0x80;
+/**
+ * `query_flags` bit: every RESULT_BATCH of the query carries each non-null
+ * BINARY value empty, zero bytes long, and a null as null, in the usual layout
+ * of the column. The server leaves the bytes out, as `/exec` does, which sends
+ * every BINARY value as `[]`. The flag adds no request field and no trailer.
+ * Set it only on a QWP version 3 connection: a server that advertises
+ * QUERY_DETAILS but speaks only version 1 ignores it, and sends the bytes.
+ */
+export const QWP_QUERY_FLAG_OMIT_BINARY_VALUES = 0x100;
+/**
+ * `query_flags` bit: QUERY_REQUEST carries `service_account` (UTF-8 after its
+ * length as a varint) after `max_rows`, the service account the query runs as.
+ * The server checks that the user may assume the account, and fails the query
+ * when not, after which the connection runs as the user. An empty name runs
+ * the query as the account the connection opened as: the user it
+ * authenticated as, or the service account that the `qdbServiceAccount` cookie
+ * of a browser's upgrade names, checked the same way. A WebSocket cannot clear
+ * that cookie, so on such a connection `EXIT SERVICE ACCOUNT` lasts until the
+ * next query that names no account. RESULT_END, EXEC_DONE and QUERY_ERROR then
+ * carry `service_account` too, after the trailers of the lower flag bits: the
+ * account the connection runs as after the query, empty for the user, which
+ * `ASSUME SERVICE ACCOUNT` and `EXIT SERVICE ACCOUNT` change, and the server
+ * when the user can no longer assume the account. A QUERY_ERROR the server
+ * sends without having read the request's flags ends with its message instead.
+ * Set it only on a QWP version 3 connection to a server that advertises
+ * QUERY_FLAGS: older servers do not know it.
+ */
+export const QWP_QUERY_FLAG_SERVICE_ACCOUNT = 0x200;
+/**
+ * `query_flags` bit: QUERY_REQUEST carries `variables` (UTF-8 after its length
+ * as a varint) after `service_account`: variables the query declares outside
+ * its SQL text, the assignments of a DECLARE block without the DECLARE
+ * keyword, such as `@lo := 10, @sym := 'BTC-USD'`, as the `variables`
+ * parameter of QuestDB's `/exec` carries them. The server reads them as a
+ * DECLARE block that opens a query, an INSERT of a query's rows, or an EXPLAIN
+ * of either; other statements do not read them. QUERY_ERROR then ends with
+ * `error_source:u8`, after the trailers of the other flags:
+ * `QWP_ERROR_SOURCE.VARIABLES` when the error lies in the variables, and its
+ * `position` is then the UTF-16 offset into their text, `QWP_ERROR_SOURCE.SQL`
+ * otherwise. A QUERY_ERROR the server sends without having read the request's
+ * flags ends with its message instead. Set it only on a QWP version 3
+ * connection to a server that advertises QUERY_FLAGS: older servers would run
+ * the query without the variables.
+ */
+export const QWP_QUERY_FLAG_VARIABLES = 0x400;
+/**
+ * Where the error of a QUERY_ERROR lies, as its `error_source` trailer of
+ * `QWP_QUERY_FLAG_VARIABLES` names it.
+ */
+export const QWP_ERROR_SOURCE = {
+  /** Outside the variables. Its position, if any, points into the SQL text. */
+  SQL: 0,
+  /**
+   * In the variables the query declared outside its SQL text. Its position, if
+   * any, is the UTF-16 offset into their text, as `/exec` reports such an
+   * error with `"errorSource":"variables"`.
+   */
+  VARIABLES: 1,
+} as const;
+
+export type QwpErrorSource =
+  (typeof QWP_ERROR_SOURCE)[keyof typeof QWP_ERROR_SOURCE];
 export const QWP_RESET_MASK_DICTIONARY = 0x01;
 
 export const QWP_SERVER_ROLE = {

@@ -13,6 +13,7 @@ import type {
   QwpConnectionFactory,
   QwpEndpointFailureObserver,
 } from "./binary-connection";
+import { qwpBrowserBaseUrl } from "./browser-base-url";
 import { redactQwpEndpoint } from "./redact-endpoint";
 
 const HOST_STATE = {
@@ -468,17 +469,14 @@ function endpointKeys(
 
 function endpointScheme(endpoint: string | URL): string | undefined {
   try {
-    const base = (
-      globalThis as typeof globalThis & { location?: { href?: string } }
-    ).location?.href;
     const protocol =
       typeof endpoint === "string"
-        ? new URL(endpoint, base).protocol
+        ? new URL(endpoint, qwpBrowserBaseUrl()).protocol
         : endpoint.protocol;
     // The browser WebSocket constructor maps HTTP-family URLs (including a
-    // relative URL resolved against location) onto the corresponding WS
-    // transport. Compare that effective transport scheme so an HTTPS-relative
-    // primary cannot share credentials and rows with a cleartext ws failover.
+    // relative URL, resolved as here) onto the corresponding WS transport.
+    // Compare that effective transport scheme so an HTTPS-relative primary
+    // cannot share credentials and rows with a cleartext ws failover.
     if (protocol === "http:") return "ws:";
     if (protocol === "https:") return "wss:";
     return protocol;

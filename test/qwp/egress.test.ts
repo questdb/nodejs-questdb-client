@@ -1,15 +1,19 @@
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { Readable } from "node:stream";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import {
   decodeQwpEgressMessage,
+  decodeQwpFrame,
   encodeQwpFrame,
   encodeQwpGorilla,
   encodeQwpQueryRequest,
   QWP_COLUMN_TYPE,
   QWP_EGRESS_CAPABILITY,
+  QWP_EGRESS_MAX_VERSION,
   QWP_EGRESS_MESSAGE,
   QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
   QWP_FLAG_GORILLA,
@@ -17,17 +21,25 @@ import {
   QWP_DEFAULT_EGRESS_INITIAL_CREDIT,
   QWP_DEFAULT_EGRESS_SERVER_INFO_TIMEOUT_MS,
   QWP_ENCODING_GORILLA,
+  QWP_HEADER_SIZE,
+  QWP_INTERVAL_UNIT,
   QWP_MAX_CELLS_PER_BATCH,
   QWP_MAX_COLUMNS_PER_TABLE,
   QWP_MAX_ZSTD_DECOMPRESSED_SIZE,
   QWP_QUERY_FLAG_COUNT_ROWS,
+  QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
   QWP_QUERY_FLAG_ERROR_POSITION,
   QWP_QUERY_FLAG_MAX_ROWS,
+  QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
   QWP_QUERY_FLAG_RESET_DICTIONARY,
+  QWP_QUERY_FLAG_SERVICE_ACCOUNT,
   QWP_QUERY_FLAG_SKIP_ROWS,
   QWP_QUERY_FLAG_STATS,
+  QWP_QUERY_FLAG_VARIABLES,
+  QWP_ERROR_SOURCE,
   QWP_RESET_MASK_DICTIONARY,
   QWP_STATUS,
+  QWP_VERSION,
   QwpByteReader,
   QwpByteWriter,
   QwpColumnType,
@@ -37,19 +49,26 @@ import {
   QwpEgressQueryError,
   QwpEgressQueryTimeoutError,
   QwpEgressRowWindowUnsupportedError,
+  QwpEgressServiceAccountUnsupportedError,
   QwpEgressSession,
   QwpEgressSessionClosedError,
+  QwpEgressVariablesUnsupportedError,
   QwpProtocolError,
   QwpResultBatchDecoder,
   QwpTableBuffer,
   QwpResultBatchView,
   QwpResultRowView,
   readQwpVarint,
+  writeQwpFrameHeader,
   writeQwpVarint,
 } from "../../packages/client-core/src/qwp";
 import type {
+  QwpEgressQuery,
   QwpEgressQueryOptions,
   QwpEgressViewCallbackControl,
+  QwpIntervalUnit,
+  QwpLong128Value,
+  QwpResultValue,
 } from "../../packages/client-core/src/qwp";
 // Internal: neither package root exports these.
 import {
@@ -179,6 +198,63 @@ function symbolDeltaBatch(
   );
 }
 
+/**
+ * A first RESULT_BATCH of one BINARY column `b`, where a null value is NULL.
+ * Under QWP_QUERY_FLAG_OMIT_BINARY_VALUES the server sends every other value
+ * empty.
+ */
+function binaryResultBatch(
+  requestId: bigint,
+  values: readonly (Uint8Array | null)[],
+): Uint8Array {
+  return variableWidthResultBatch(
+    requestId,
+    "b",
+    QWP_COLUMN_TYPE.BINARY,
+    values,
+  );
+}
+
+/**
+ * A first RESULT_BATCH of one VARCHAR, STRING or BINARY column `name`, holding
+ * the bytes of each value as given, where a null value is NULL.
+ */
+function variableWidthResultBatch(
+  requestId: bigint,
+  name: string,
+  type: QwpColumnType,
+  values: readonly (Uint8Array | null)[],
+): Uint8Array {
+  const payload = new QwpByteWriter();
+  payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(requestId);
+  writeQwpVarint(payload, 0); // batch sequence
+  writeQwpVarint(payload, 0); // empty dictionary delta start
+  writeQwpVarint(payload, 0); // empty dictionary delta count
+  writeQwpVarint(payload, 0); // table name
+  writeQwpVarint(payload, values.length); // rows
+  writeQwpVarint(payload, 1); // columns
+  writeString(payload, name);
+  payload.writeUint8(type);
+  const nulls = new Uint8Array((values.length + 7) >> 3);
+  values.forEach((value, row) => {
+    if (value === null) nulls[row >> 3] |= 1 << (row & 7);
+  });
+  if (values.includes(null)) payload.writeUint8(1).writeBytes(nulls);
+  else payload.writeUint8(0);
+  // An offset per non-null value after the leading zero, then their bytes.
+  payload.writeUint32(0);
+  let offset = 0;
+  for (const value of values) {
+    if (value !== null) payload.writeUint32((offset += value.length));
+  }
+  for (const value of values) if (value !== null) payload.writeBytes(value);
+  return encodeQwpFrame(
+    payload.toUint8Array(),
+    QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+    1,
+  );
+}
+
 function emptyResultBatch(
   requestId: bigint,
   batchSequence: number,
@@ -229,6 +305,35 @@ function execDone(
   writeQwpVarint(payload, rowsAffected);
   trailer?.(payload);
   return encodeQwpFrame(payload.toUint8Array());
+}
+
+/** The `designated_timestamp:i32` QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP appends. */
+function designatedTimestamp(index: number): TerminalTrailer {
+  return (writer) => void writer.writeInt32(index);
+}
+
+/**
+ * The `service_account` QWP_QUERY_FLAG_SERVICE_ACCOUNT appends: UTF-8 after
+ * its length as a varint, "" for the user.
+ */
+function serviceAccountTrailer(name: string): TerminalTrailer {
+  return (writer) => writeString(writer, name);
+}
+
+/** Appends `trailer` to a whole frame, and grows the payload length to match. */
+function withTrailer(frame: Uint8Array, trailer: TerminalTrailer): Uint8Array {
+  const writer = new QwpByteWriter();
+  trailer(writer);
+  const bytes = writer.toUint8Array();
+  const grown = new Uint8Array(frame.length + bytes.length);
+  grown.set(frame);
+  grown.set(bytes, frame.length);
+  new DataView(grown.buffer).setUint32(
+    FRAME_PAYLOAD_LENGTH_OFFSET,
+    grown.length - QWP_HEADER_SIZE,
+    true,
+  );
+  return grown;
 }
 
 /** The statistics block QWP_QUERY_FLAG_STATS appends. */
@@ -774,6 +879,8 @@ function queryError(
   status: number = QWP_STATUS.PARSE_ERROR,
   /** The position trailer of QWP_QUERY_FLAG_ERROR_POSITION, when sent. */
   position?: number,
+  /** The trailer of QWP_QUERY_FLAG_SERVICE_ACCOUNT, when sent. */
+  serviceAccount?: string,
 ): Uint8Array {
   const bytes = new TextEncoder().encode(message);
   const payload = new QwpByteWriter();
@@ -784,6 +891,7 @@ function queryError(
     .writeUint16(bytes.length)
     .writeBytes(bytes);
   if (position !== undefined) payload.writeInt32(position);
+  if (serviceAccount !== undefined) writeString(payload, serviceAccount);
   return encodeQwpFrame(payload.toUint8Array());
 }
 
@@ -821,6 +929,55 @@ class FakeConnection implements QwpBinaryConnection {
 
   receive(payload: Uint8Array): void {
     this.incoming.push(payload);
+  }
+}
+
+/** The version byte of the QWP header, after the four-byte magic. */
+const FRAME_VERSION_OFFSET = 4;
+/** The payload length of the QWP header, a uint32 after the table count. */
+const FRAME_PAYLOAD_LENGTH_OFFSET = 8;
+
+/**
+ * A connection to a server that negotiated QWP `version`: every frame it
+ * receives carries that version, SERVER_INFO included, as every frame of
+ * such a server does.
+ */
+class VersionedFakeConnection extends FakeConnection {
+  /**
+   * The account a server reports for a session that names its account with
+   * every query, as it does on a version 3 connection with QUERY_FLAGS: each
+   * RESULT_END, EXEC_DONE and QUERY_ERROR received then ends with it, as the
+   * account the connection runs as after the query. Undefined, the default,
+   * receives the frames as built.
+   */
+  serviceAccountReport?: string;
+
+  constructor(private readonly version: number) {
+    super();
+  }
+
+  override receive(payload: Uint8Array): void {
+    const kind = payload[QWP_HEADER_SIZE];
+    const isTerminal =
+      kind === QWP_EGRESS_MESSAGE.RESULT_END ||
+      kind === QWP_EGRESS_MESSAGE.EXEC_DONE ||
+      kind === QWP_EGRESS_MESSAGE.QUERY_ERROR;
+    this.receiveAsIs(
+      isTerminal && this.serviceAccountReport !== undefined
+        ? withTrailer(payload, serviceAccountTrailer(this.serviceAccountReport))
+        : payload,
+    );
+  }
+
+  /**
+   * Receives the frame without the service account the server would report:
+   * the baseline QUERY_ERROR of a request the server did not read, or a frame
+   * a test breaks on purpose.
+   */
+  receiveAsIs(payload: Uint8Array): void {
+    const frame = payload.slice();
+    frame[FRAME_VERSION_OFFSET] = this.version;
+    super.receive(frame);
   }
 }
 
@@ -1594,6 +1751,98 @@ describe("QWP result batch decoder", () => {
     }
   });
 
+  // QuestDB stores a VARCHAR as the bytes it was sent, without checking that
+  // they are UTF-8: what an ILP sender or a CSV import wrote in Latin-1 keeps
+  // its Latin-1 bytes, and both `/exec` and QWP return them unchanged. A
+  // browser shows each malformed sequence of `/exec`'s answer as U+FFFD, and
+  // so does every accessor here, instead of failing the result.
+  it("decodes VARCHAR and STRING values that are not valid UTF-8 with U+FFFD", () => {
+    const latin1 = Uint8Array.of(0x63, 0x61, 0x66, 0xe9); // "café" in Latin-1
+    const stray = Uint8Array.of(0x6f, 0x6b, 0xff, 0xfe, 0x62, 0x61, 0x64);
+    const expected = ["caf\uFFFD", null, "ok\uFFFD\uFFFDbad"];
+    for (const type of [QWP_COLUMN_TYPE.VARCHAR, QWP_COLUMN_TYPE.STRING]) {
+      const message = decodeQwpEgressMessage(
+        variableWidthResultBatch(0n, "v", type, [latin1, null, stray]),
+      );
+      if (message.kind !== "result-batch")
+        throw new Error("unexpected message");
+
+      const batch = new QwpResultBatchDecoder().decode(message);
+      expect(batch.columns[0].values).toEqual(expected);
+
+      const view = new QwpResultBatchDecoder().decodeView(message);
+      const column = view.column(0);
+      const rows = [0, 1, 2];
+      expect(rows.map((row) => column.getString(row))).toEqual(expected);
+      expect(rows.map((row) => column.get(row))).toEqual(expected);
+      expect(rows.map((row) => view.row(row).getString(0))).toEqual(expected);
+      // The bytes as stored stay available.
+      expect(column.getUtf8View(0)).toEqual(latin1);
+      expect(view.materialize().columns[0].values).toEqual(expected);
+      view.release();
+    }
+  });
+
+  it("keeps the leading U+FEFF of VARCHAR and STRING values", () => {
+    // Values are length-delimited, not streams with a signature: a decoder
+    // that consumed a leading byte order mark would make "\uFEFFa" read as
+    // "a", unlike the bytes getUtf8View() returns.
+    const values = [
+      Uint8Array.of(0xef, 0xbb, 0xbf, 0x61),
+      Uint8Array.of(0xef, 0xbb, 0xbf),
+      Uint8Array.of(0x61),
+    ];
+    const expected = ["\uFEFFa", "\uFEFF", "a"];
+    for (const type of [QWP_COLUMN_TYPE.VARCHAR, QWP_COLUMN_TYPE.STRING]) {
+      const message = decodeQwpEgressMessage(
+        variableWidthResultBatch(0n, "v", type, values),
+      );
+      if (message.kind !== "result-batch")
+        throw new Error("unexpected message");
+
+      const batch = new QwpResultBatchDecoder().decode(message);
+      expect(batch.columns[0].values).toEqual(expected);
+
+      const view = new QwpResultBatchDecoder().decodeView(message);
+      const column = view.column(0);
+      const rows = [0, 1, 2];
+      expect(rows.map((row) => column.getString(row))).toEqual(expected);
+      expect(rows.map((row) => column.get(row))).toEqual(expected);
+      expect(rows.map((row) => view.row(row).getString(0))).toEqual(expected);
+      expect(view.materialize().columns[0].values).toEqual(expected);
+      view.release();
+    }
+  });
+
+  it("rejects a column name that is not valid UTF-8", () => {
+    // The server encodes names, symbols and messages itself, so a malformed
+    // one is a corrupt frame, unlike a VARCHAR value.
+    const payload = new QwpByteWriter();
+    payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(0n);
+    writeQwpVarint(payload, 0); // batch sequence
+    writeQwpVarint(payload, 0); // empty dictionary delta start
+    writeQwpVarint(payload, 0); // empty dictionary delta count
+    writeQwpVarint(payload, 0); // table name
+    writeQwpVarint(payload, 0); // rows
+    writeQwpVarint(payload, 1); // columns
+    writeQwpVarint(payload, 1);
+    payload.writeUint8(0xe9); // column name: a lone Latin-1 "é"
+    payload.writeUint8(QWP_COLUMN_TYPE.INT);
+    payload.writeUint8(0); // null flag, still present for a zero-row column
+
+    const message = decodeQwpEgressMessage(
+      encodeQwpFrame(
+        payload.toUint8Array(),
+        QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+        1,
+      ),
+    );
+    if (message.kind !== "result-batch") throw new Error("unexpected message");
+    const decode = () => new QwpResultBatchDecoder().decode(message);
+    expect(decode).toThrow(QwpProtocolError);
+    expect(decode).toThrow("invalid UTF-8 payload");
+  });
+
   it("exposes bounded zero-copy column views without value arrays", () => {
     const message = decodeQwpEgressMessage(firstResultBatch());
     if (message.kind !== "result-batch") throw new Error("unexpected message");
@@ -1842,6 +2091,105 @@ describe("QWP result batch decoder", () => {
     expect(row[17]).toEqual(Uint8Array.of(1, 2, 3));
     expect(row[18]).toBe(-1);
   });
+
+  // A column of `values`, each stored as `width` little-endian bytes after
+  // the column's no-NULL flag and `details`: a DECIMAL's scale, a GEOHASH's
+  // precision.
+  function storedValues(
+    type: QwpColumnType,
+    details: (payload: QwpByteWriter) => void,
+    width: number,
+    values: readonly bigint[],
+  ) {
+    const payload = resultBatchHeader(values.length, [["c", type]]);
+    payload.writeUint8(0);
+    details(payload);
+    for (const value of values) {
+      const stored = BigInt.asUintN(width * 8, value);
+      for (let byte = 0; byte < width; byte++) {
+        payload.writeUint8(Number((stored >> BigInt(byte * 8)) & 0xffn));
+      }
+    }
+    const message = decodeQwpEgressMessage(
+      encodeQwpFrame(payload.toUint8Array(), 0, 1),
+    );
+    if (message.kind !== "result-batch") throw new Error("unexpected message");
+    return message;
+  }
+
+  it.each([
+    ["DECIMAL64", 8, QWP_COLUMN_TYPE.DECIMAL64],
+    ["DECIMAL128", 16, QWP_COLUMN_TYPE.DECIMAL128],
+    ["DECIMAL256", 32, QWP_COLUMN_TYPE.DECIMAL256],
+  ] as const)(
+    "decodes %s values as signed %i-byte integers",
+    (_, width, type) => {
+      // Given: both ends of the range, small values of either sign, and values
+      // whose lower words have their top bit set
+      const bits = BigInt(width * 8);
+      const values = [
+        0n,
+        1n,
+        -1n,
+        123456789n,
+        -123456789n,
+        (1n << 63n) + 5n,
+        -(1n << 63n) - 5n,
+        (1n << (bits - 1n)) - 1n,
+        -(1n << (bits - 1n)),
+      ].map((value) => BigInt.asIntN(width * 8, value));
+      const message = storedValues(
+        type,
+        (payload) => payload.writeUint8(2),
+        width,
+        values,
+      );
+
+      // When
+      const decoded = new QwpResultBatchDecoder().decode(message).columns[0];
+      const view = new QwpResultBatchDecoder().decodeView(message);
+      const column = view.column(0);
+      const rows = values.map((_, row) => row);
+
+      // Then
+      const expected = values.map((unscaled) => ({ unscaled, scale: 2 }));
+      expect(decoded.values).toEqual(expected);
+      expect(rows.map((row) => column.get(row))).toEqual(expected);
+      expect(rows.map((row) => column.getDecimalUnscaled(row))).toEqual(values);
+      view.release();
+    },
+  );
+
+  it.each([1, 5, 8, 13, 20, 32, 37, 40, 47, 48, 49, 55, 56, 57, 60])(
+    "decodes GEOHASH values of %i bits without their padding",
+    (precisionBits) => {
+      // Given: values with every padding bit above the precision set, as
+      // QuestDB's storage may leave them
+      const width = Math.ceil(precisionBits / 8);
+      const mask = (1n << BigInt(precisionBits)) - 1n;
+      const padding = BigInt.asUintN(width * 8, ~mask);
+      const expected = [0n, 1n, mask, 0x5a5a5a5a5a5a5a5an & mask];
+      const message = storedValues(
+        QWP_COLUMN_TYPE.GEOHASH,
+        (payload) => writeQwpVarint(payload, precisionBits),
+        width,
+        expected.map((value) => value | padding),
+      );
+
+      // When
+      const decoded = new QwpResultBatchDecoder().decode(message).columns[0];
+      const view = new QwpResultBatchDecoder().decodeView(message);
+      const column = view.column(0);
+      const rows = expected.map((_, row) => row);
+
+      // Then
+      const values = expected.map((bits) => ({ bits, precisionBits }));
+      expect(decoded.values).toEqual(values);
+      expect(rows.map((row) => column.get(row))).toEqual(values);
+      expect(rows.map((row) => column.getGeohashBits(row))).toEqual(expected);
+      view.release();
+    },
+  );
 
   it("decompresses a Zstd RESULT_BATCH body", () => {
     const message = decodeQwpEgressMessage(compressedIntResultBatch(7n));
@@ -2519,6 +2867,38 @@ describe("QwpEgressSession", () => {
       kind: "result-end",
       totalRows: 3n,
     });
+    await session.close();
+  });
+
+  it("streams a VARCHAR value that is not valid UTF-8 and keeps the connection", async () => {
+    // QuestDB returns the bytes a Latin-1 source stored, as `/exec` does. They
+    // decode with U+FFFD, rather than failing the query as a protocol error
+    // and closing the connection under every other query of the session.
+    const connection = new FakeConnection();
+    const session = createQwpEgressSession(connection);
+    connection.receive(serverInfo());
+    await session.ready;
+
+    const query = await session.query("select v from t");
+    connection.receive(
+      variableWidthResultBatch(query.requestId, "v", QWP_COLUMN_TYPE.VARCHAR, [
+        Uint8Array.of(0x63, 0x61, 0x66, 0xe9), // "café" in Latin-1
+      ]),
+    );
+    connection.receive(resultEnd(query.requestId, 1n));
+    const values: QwpResultValue[] = [];
+    for await (const batch of query) values.push(...batch.columns[0].values);
+    expect(values).toEqual(["caf\uFFFD"]);
+    await expect(query.completion).resolves.toMatchObject({
+      kind: "result-end",
+    });
+
+    const next = await session.query("select 1");
+    connection.receive(resultEnd(next.requestId, 0n, 0n));
+    await expect(next.completion).resolves.toMatchObject({
+      kind: "result-end",
+    });
+    expect(connection.closeCalls).toEqual([]);
     await session.close();
   });
 
@@ -4492,25 +4872,63 @@ describe("QwpEgressSession", () => {
 describe("QwpEgressSession query details", () => {
   const DETAILS =
     QWP_EGRESS_CAPABILITY.QUERY_FLAGS | QWP_EGRESS_CAPABILITY.QUERY_DETAILS;
+  const SERVICE_ACCOUNT = QWP_QUERY_FLAG_SERVICE_ACCOUNT;
   // Per-query timeouts own capability 0x08 and flag 0x02 in released clients
   // (c-questdb-client 7.2.0 and the Python client built on it), which send the
   // flag, followed by timeout_ms, to a server that advertises the capability.
   const QUERY_TIMEOUT_CAPABILITY = 0x08;
   const QUERY_TIMEOUT_FLAG = 0x02;
-  const ALL_REPORTS: QwpEgressQueryOptions = {
+  // Every query-details option but the row window.
+  const ALL_DETAILS: QwpEgressQueryOptions = {
     errorPosition: true,
     stats: true,
     countRows: true,
+    designatedTimestamp: true,
+    omitBinaryValues: true,
   };
 
+  /**
+   * A session with a server that advertises `capabilities` and negotiated
+   * `version`, by default 3, as QuestDB does with this client.
+   */
   async function openSession(
     capabilities: number = DETAILS,
-  ): Promise<{ connection: FakeConnection; session: QwpEgressSession }> {
-    const connection = new FakeConnection();
+    version: number = QWP_EGRESS_MAX_VERSION,
+  ): Promise<{
+    connection: VersionedFakeConnection;
+    session: QwpEgressSession;
+  }> {
+    const connection = new VersionedFakeConnection(version);
     const session = createQwpEgressSession(connection);
     connection.receive(serverInfo(capabilities));
     await session.ready;
+    // Such a session names its account with every query: the server reports
+    // the account, the user's, with each terminal frame.
+    if (
+      version >= 3 &&
+      (capabilities & QWP_EGRESS_CAPABILITY.QUERY_FLAGS) !== 0
+    ) {
+      connection.serviceAccountReport = "";
+    }
     return { connection, session };
+  }
+
+  /**
+   * The bytes a request carries after its bind section on a version 3
+   * connection with QUERY_FLAGS: `flags`, which always name the service
+   * account, as a varint, the fields of the other flags, and the empty name
+   * of the user's account.
+   */
+  function flagged(flags: number, ...fields: number[]): number[] {
+    const bytes: number[] = [];
+    for (let value = flags | SERVICE_ACCOUNT; ; value >>>= 7) {
+      if (value < 0x80) {
+        bytes.push(value);
+        break;
+      }
+      bytes.push((value & 0x7f) | 0x80);
+    }
+    return [...bytes, ...fields, 0x00];
   }
 
   /** The bytes a QUERY_REQUEST carries after its bind section. */
@@ -4536,48 +4954,134 @@ describe("QwpEgressSession query details", () => {
       return requestTail(connection.sent[0], query.requestId, "select 1");
     };
 
-    expect(await capture(DETAILS, ALL_REPORTS)).toEqual([
-      QWP_QUERY_FLAG_ERROR_POSITION |
+    // Every request names its service account, the user's empty name here,
+    // which follows the fields of the other flags; the designated
+    // timestamp's 0x80 and the omission of BINARY values' 0x100 would make
+    // the flags a two-byte varint even without the service account's 0x200.
+    expect(await capture(DETAILS, ALL_DETAILS)).toEqual([
+      0x80 |
+        QWP_QUERY_FLAG_ERROR_POSITION |
         QWP_QUERY_FLAG_STATS |
         QWP_QUERY_FLAG_COUNT_ROWS,
+      (QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP |
+        QWP_QUERY_FLAG_OMIT_BINARY_VALUES |
+        SERVICE_ACCOUNT) >>
+        7,
+      0x00,
     ]);
+    expect(await capture(DETAILS, { designatedTimestamp: true })).toEqual(
+      flagged(QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP),
+    );
+    expect(await capture(DETAILS, { omitBinaryValues: true })).toEqual(
+      flagged(QWP_QUERY_FLAG_OMIT_BINARY_VALUES),
+    );
     // The window values follow the flags, skip_rows first; 300 takes two
     // varint bytes.
     // Every flag bit but 0x02, which per-query timeouts own.
     expect(
       await capture(DETAILS, {
-        ...ALL_REPORTS,
+        ...ALL_DETAILS,
         resetDictionary: true,
         skipRows: 300,
         maxRows: 0n,
       }),
-    ).toEqual([0x7d, 0xac, 0x02, 0x00]);
+    ).toEqual([0xfd, 0x07, 0xac, 0x02, 0x00, 0x00]);
     // Skipping no rows is no row window.
-    expect(await capture(DETAILS, { skipRows: 0, maxRows: 5 })).toEqual([
-      QWP_QUERY_FLAG_MAX_ROWS,
-      5,
-    ]);
-    expect(await capture(DETAILS, { skipRows: 0n })).toEqual([]);
-    expect(await capture(DETAILS)).toEqual([]);
+    expect(await capture(DETAILS, { skipRows: 0, maxRows: 5 })).toEqual(
+      flagged(QWP_QUERY_FLAG_MAX_ROWS, 5),
+    );
+    expect(await capture(DETAILS, { skipRows: 0n })).toEqual(flagged(0));
+    expect(await capture(DETAILS)).toEqual(flagged(0));
     // A server without the capability is sent the request it understands,
     // as one without QUERY_FLAGS is for resetDictionary.
     expect(
-      await capture(QWP_EGRESS_CAPABILITY.QUERY_FLAGS, ALL_REPORTS),
-    ).toEqual([]);
+      await capture(QWP_EGRESS_CAPABILITY.QUERY_FLAGS, ALL_DETAILS),
+    ).toEqual(flagged(0));
     expect(
       await capture(QWP_EGRESS_CAPABILITY.QUERY_FLAGS, {
-        ...ALL_REPORTS,
+        ...ALL_DETAILS,
         resetDictionary: true,
       }),
-    ).toEqual([QWP_QUERY_FLAG_RESET_DICTIONARY]);
+    ).toEqual(flagged(QWP_QUERY_FLAG_RESET_DICTIONARY));
     // So is a server with per-query timeouts but without the query details.
     expect(
       await capture(
         QWP_EGRESS_CAPABILITY.QUERY_FLAGS | QUERY_TIMEOUT_CAPABILITY,
-        { ...ALL_REPORTS, resetDictionary: true },
+        { ...ALL_DETAILS, resetDictionary: true },
       ),
-    ).toEqual([QWP_QUERY_FLAG_RESET_DICTIONARY]);
-    expect(await capture(0, { ...ALL_REPORTS, skipRows: 0 })).toEqual([]);
+    ).toEqual(flagged(QWP_QUERY_FLAG_RESET_DICTIONARY));
+    // Without QUERY_FLAGS no flag at all: not even the service account.
+    expect(await capture(0, { ...ALL_DETAILS, skipRows: 0 })).toEqual([]);
+  });
+
+  it("asks for the designated timestamp and BINARY omission only on version 3", async () => {
+    // A server that advertises QUERY_DETAILS at version 1 predates both
+    // options: it would ignore them, and end a result without the trailer the
+    // client then reads. Such a server gets the other details.
+    const capture = async (
+      options: QwpEgressQueryOptions,
+    ): Promise<number[]> => {
+      const { connection, session } = await openSession(DETAILS, QWP_VERSION);
+      const query = await session.query("select 1", options);
+      await session.close();
+      await query.completion.catch(() => undefined);
+      return requestTail(connection.sent[0], query.requestId, "select 1");
+    };
+    expect(await capture(ALL_DETAILS)).toEqual([
+      QWP_QUERY_FLAG_ERROR_POSITION |
+        QWP_QUERY_FLAG_STATS |
+        QWP_QUERY_FLAG_COUNT_ROWS,
+    ]);
+    expect(await capture({ designatedTimestamp: true })).toEqual([]);
+    expect(await capture({ omitBinaryValues: true })).toEqual([]);
+    expect(await capture({ ...ALL_DETAILS, maxRows: 5 })).toEqual([
+      QWP_QUERY_FLAG_ERROR_POSITION |
+        QWP_QUERY_FLAG_STATS |
+        QWP_QUERY_FLAG_COUNT_ROWS |
+        QWP_QUERY_FLAG_MAX_ROWS,
+      5,
+    ]);
+
+    // The query ends with the details it asked for, and the BINARY values
+    // arrive in full.
+    const { connection, session } = await openSession(DETAILS, QWP_VERSION);
+    const designated = await session.query("select * from x", {
+      designatedTimestamp: true,
+      countRows: true,
+    });
+    connection.receive(firstResultBatch(designated.requestId));
+    connection.receive(
+      resultEnd(designated.requestId, 3n, 0n, (writer) =>
+        writeQwpVarint(writer, 3),
+      ),
+    );
+    for await (const batch of designated) expect(batch.rowCount).toBe(3);
+    const completion = await designated.completion;
+    expect(completion).toMatchObject({
+      kind: "result-end",
+      totalRows: 3n,
+      rowCount: 3n,
+      version: QWP_VERSION,
+    });
+    expect(completion).not.toHaveProperty("designatedTimestamp");
+    await session.close();
+
+    const binarySession = await openSession(DETAILS, QWP_VERSION);
+    const binary = await binarySession.session.query("select b from x", {
+      omitBinaryValues: true,
+    });
+    binarySession.connection.receive(
+      binaryResultBatch(binary.requestId, [Uint8Array.of(1, 2, 3), null]),
+    );
+    binarySession.connection.receive(resultEnd(binary.requestId, 2n));
+    const values: unknown[] = [];
+    for await (const batch of binary) {
+      for (let row = 0; row < batch.rowCount; row++) {
+        values.push(batch.get(row, 0));
+      }
+    }
+    expect(values).toEqual([Uint8Array.of(1, 2, 3), null]);
+    await binarySession.session.close();
   });
 
   it("leaves the per-query timeout bits of released clients free", () => {
@@ -4593,6 +5097,10 @@ describe("QwpEgressSession query details", () => {
       QWP_QUERY_FLAG_COUNT_ROWS,
       QWP_QUERY_FLAG_SKIP_ROWS,
       QWP_QUERY_FLAG_MAX_ROWS,
+      QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP,
+      QWP_QUERY_FLAG_OMIT_BINARY_VALUES,
+      QWP_QUERY_FLAG_SERVICE_ACCOUNT,
+      QWP_QUERY_FLAG_VARIABLES,
     ];
     for (const bits of [capabilities, flags]) {
       let union = 0;
@@ -4619,6 +5127,24 @@ describe("QwpEgressSession query details", () => {
     expect(QWP_QUERY_FLAG_COUNT_ROWS).toBe(0x10);
     expect(QWP_QUERY_FLAG_SKIP_ROWS).toBe(0x20);
     expect(QWP_QUERY_FLAG_MAX_ROWS).toBe(0x40);
+    expect(QWP_QUERY_FLAG_DESIGNATED_TIMESTAMP).toBe(0x80);
+    expect(QWP_QUERY_FLAG_OMIT_BINARY_VALUES).toBe(0x100);
+  });
+
+  it("pins the version 3 values to the server's", () => {
+    // QwpConstants and QwpEgressMsgKind in questdb/questdb#8693 use these
+    // values. The other tests build the frames they decode from the same
+    // constants, so a type code moved to an unused value and swapped error
+    // sources passed them all: the client would then refuse INTERVAL, NULL and
+    // STRING results, and point an error in the variables into the SQL.
+    expect(QWP_COLUMN_TYPE.INTERVAL).toBe(0x19);
+    expect(QWP_COLUMN_TYPE.NULL).toBe(0x1a);
+    expect(QWP_COLUMN_TYPE.STRING).toBe(0x1b);
+    expect(QWP_COLUMN_TYPE.LONG128).toBe(0x1c);
+    expect(QWP_INTERVAL_UNIT).toEqual({ RAW: 0, MICROS: 1, NANOS: 2 });
+    expect(QWP_ERROR_SOURCE).toEqual({ SQL: 0, VARIABLES: 1 });
+    expect(QWP_QUERY_FLAG_SERVICE_ACCOUNT).toBe(0x200);
+    expect(QWP_QUERY_FLAG_VARIABLES).toBe(0x400);
   });
 
   it("reports the row count and statistics on a result's completion", async () => {
@@ -4631,14 +5157,16 @@ describe("QwpEgressSession query details", () => {
     });
     expect(
       requestTail(connection.sent[0], query.requestId, "select * from x"),
-    ).toEqual([
-      QWP_QUERY_FLAG_STATS |
-        QWP_QUERY_FLAG_COUNT_ROWS |
-        QWP_QUERY_FLAG_SKIP_ROWS |
-        QWP_QUERY_FLAG_MAX_ROWS,
-      10,
-      3,
-    ]);
+    ).toEqual(
+      flagged(
+        QWP_QUERY_FLAG_STATS |
+          QWP_QUERY_FLAG_COUNT_ROWS |
+          QWP_QUERY_FLAG_SKIP_ROWS |
+          QWP_QUERY_FLAG_MAX_ROWS,
+        10,
+        3,
+      ),
+    );
     connection.receive(firstResultBatch(query.requestId));
     connection.receive(
       resultEnd(query.requestId, 3n, 0n, (writer) => {
@@ -4664,12 +5192,12 @@ describe("QwpEgressSession query details", () => {
       },
     });
 
-    // The next query asks for nothing, so it is sent without flags and its
-    // baseline RESULT_END is read without trailers.
+    // The next query asks for nothing, so it is sent with the service account
+    // alone, and its RESULT_END is read with that trailer alone.
     const plain = await session.query("select * from x");
     expect(
       requestTail(connection.sent[1], plain.requestId, "select * from x"),
-    ).toEqual([]);
+    ).toEqual(flagged(0));
     // The connection's dictionary already holds the first query's two symbols.
     connection.receive(symbolDeltaBatch(plain.requestId, 0, 2, [], 1));
     connection.receive(resultEnd(plain.requestId, 1n, 0n));
@@ -4680,6 +5208,146 @@ describe("QwpEgressSession query details", () => {
     expect(plainDone).toMatchObject({ kind: "result-end", totalRows: 1n });
     expect(plainDone).not.toHaveProperty("rowCount");
     expect(plainDone).not.toHaveProperty("stats");
+    await session.close();
+  });
+
+  it("reports the designated timestamp on a result's completion", async () => {
+    const { connection, session } = await openSession();
+    const query = await session.query("select * from x", {
+      designatedTimestamp: true,
+      countRows: true,
+      stats: true,
+    });
+    connection.receive(firstResultBatch(query.requestId));
+    connection.receive(
+      resultEnd(query.requestId, 3n, 0n, (writer) => {
+        writeQwpVarint(writer, 3); // rows in the whole result set
+        queryStats([1, 2, 0, 0], false)(writer);
+        designatedTimestamp(1)(writer); // the last trailer
+      }),
+    );
+    for await (const batch of query) expect(batch.rowCount).toBe(3);
+    await expect(query.completion).resolves.toMatchObject({
+      kind: "result-end",
+      totalRows: 3n,
+      rowCount: 3n,
+      stats: { compileNanos: 1n, executeNanos: 2n },
+      designatedTimestamp: 1,
+    });
+
+    // -1: a result without a designated timestamp. The views report it too.
+    const views = await session.queryViews("select * from x", () => undefined, {
+      designatedTimestamp: true,
+    });
+    // The connection's dictionary already holds the first query's two symbols.
+    connection.receive(symbolDeltaBatch(views.requestId, 0, 2, [], 1));
+    connection.receive(
+      resultEnd(views.requestId, 1n, 0n, designatedTimestamp(-1)),
+    );
+    const viewsDone = await views.completion;
+    expect(viewsDone).toMatchObject({
+      kind: "result-end",
+      totalRows: 1n,
+      designatedTimestamp: -1,
+    });
+    expect(viewsDone).not.toHaveProperty("rowCount");
+    expect(viewsDone).not.toHaveProperty("stats");
+
+    // A query that does not ask is sent without the flag, and its RESULT_END
+    // carries no designated timestamp.
+    const plain = await session.query("select * from x");
+    expect(
+      requestTail(connection.sent[2], plain.requestId, "select * from x"),
+    ).toEqual(flagged(0));
+    connection.receive(symbolDeltaBatch(plain.requestId, 0, 2, [], 1));
+    connection.receive(resultEnd(plain.requestId, 1n, 0n));
+    for await (const batch of plain) expect(batch.rowCount).toBe(1);
+    expect(await plain.completion).not.toHaveProperty("designatedTimestamp");
+    await session.close();
+  });
+
+  it("asks the server to leave the bytes of BINARY values out", async () => {
+    const { connection, session } = await openSession();
+    const empty = new Uint8Array(0);
+    const query = await session.query("select b from x", {
+      omitBinaryValues: true,
+      countRows: true,
+    });
+    // The flag carries no field of its own.
+    expect(
+      requestTail(connection.sent[0], query.requestId, "select b from x"),
+    ).toEqual(
+      flagged(QWP_QUERY_FLAG_COUNT_ROWS | QWP_QUERY_FLAG_OMIT_BINARY_VALUES),
+    );
+    // The server sends each non-null value empty and a null as null, and adds
+    // no trailer for the flag.
+    connection.receive(
+      binaryResultBatch(query.requestId, [empty, null, empty]),
+    );
+    connection.receive(
+      resultEnd(query.requestId, 3n, 0n, (writer) => writeQwpVarint(writer, 3)),
+    );
+    const values: unknown[] = [];
+    for await (const batch of query) {
+      for (let row = 0; row < batch.rowCount; row++) {
+        values.push(batch.get(row, 0));
+      }
+    }
+    expect(values).toEqual([empty, null, empty]);
+    await expect(query.completion).resolves.toMatchObject({
+      kind: "result-end",
+      totalRows: 3n,
+      rowCount: 3n,
+    });
+
+    // The views read them the same way.
+    const viewed: unknown[] = [];
+    const views = await session.queryViews(
+      "select b from x",
+      (batch) => {
+        for (let row = 0; row < batch.rowCount; row++) {
+          viewed.push(batch.get(row, 0));
+        }
+      },
+      { omitBinaryValues: true },
+    );
+    expect(
+      requestTail(connection.sent[1], views.requestId, "select b from x"),
+    ).toEqual(flagged(QWP_QUERY_FLAG_OMIT_BINARY_VALUES));
+    connection.receive(binaryResultBatch(views.requestId, [null, empty]));
+    connection.receive(resultEnd(views.requestId, 2n));
+    await expect(views.completion).resolves.toMatchObject({
+      kind: "result-end",
+      totalRows: 2n,
+    });
+    expect(viewed).toEqual([null, empty]);
+
+    // A query that does not ask is sent without the flag, and gets the bytes.
+    const plain = await session.query("select b from x");
+    expect(
+      requestTail(connection.sent[2], plain.requestId, "select b from x"),
+    ).toEqual(flagged(0));
+    connection.receive(
+      binaryResultBatch(plain.requestId, [Uint8Array.of(1, 2, 3), null]),
+    );
+    connection.receive(resultEnd(plain.requestId, 2n));
+    const bytes: unknown[] = [];
+    for await (const batch of plain) {
+      for (let row = 0; row < batch.rowCount; row++) {
+        bytes.push(batch.get(row, 0));
+      }
+    }
+    expect(bytes).toEqual([Uint8Array.of(1, 2, 3), null]);
+
+    // A statement ignores the flag.
+    const insert = await session.query("insert into x values (1)", {
+      omitBinaryValues: true,
+    });
+    connection.receive(execDone(insert.requestId));
+    await expect(insert.completion).resolves.toMatchObject({
+      kind: "exec-done",
+      rowsAffected: 1n,
+    });
     await session.close();
   });
 
@@ -4701,7 +5369,7 @@ describe("QwpEgressSession query details", () => {
     // A statement ignores the row count and the window, and reports its
     // statistics on EXEC_DONE.
     const insert = await session.query("insert into x values (1)", {
-      ...ALL_REPORTS,
+      ...ALL_DETAILS,
       maxRows: 5,
     });
     connection.receive(
@@ -4720,6 +5388,7 @@ describe("QwpEgressSession query details", () => {
       },
     });
     expect(insertDone).not.toHaveProperty("rowCount");
+    expect(insertDone).not.toHaveProperty("designatedTimestamp");
     await session.close();
   });
 
@@ -4768,12 +5437,22 @@ describe("QwpEgressSession query details", () => {
       ),
     ).resolves.toBeUndefined();
     // A request the server cannot decode is answered with the baseline frame,
-    // flags or not.
-    await expect(
-      positionOf("select 3", (requestId) =>
-        queryError(requestId, "incomplete varint: buffer underflow"),
-      ),
-    ).resolves.toBeUndefined();
+    // flags or not, which carries no service account either.
+    const undecodable = await session.query("select 3", {
+      errorPosition: true,
+    });
+    connection.receiveAsIs(
+      queryError(undecodable.requestId, "incomplete varint: buffer underflow"),
+    );
+    const baseline = await undecodable.completion.catch(
+      (caught: unknown) => caught,
+    );
+    expect(baseline).toBeInstanceOf(QwpEgressQueryError);
+    expect(baseline).toMatchObject({
+      message: "incomplete varint: buffer underflow",
+      position: undefined,
+      serviceAccount: undefined,
+    });
     // Zero is the start of the statement, and reported as such.
     await expect(
       positionOf("COPY t FROM stdin", (requestId) =>
@@ -4833,7 +5512,7 @@ describe("QwpEgressSession query details", () => {
     for (const options of [
       { maxRows: 10 },
       { skipRows: 5 },
-      { ...ALL_REPORTS, skipRows: 1n, maxRows: 0 },
+      { ...ALL_DETAILS, skipRows: 1n, maxRows: 0 },
       // maxRows: 0 is a window on its own, unlike skipRows: 0 below: such a
       // server would stream every row of a query that asked for none.
       { maxRows: 0 },
@@ -4854,7 +5533,7 @@ describe("QwpEgressSession query details", () => {
     const query = await session.query("select 1", { skipRows: 0 });
     expect(
       requestTail(connection.sent[0], query.requestId, "select 1"),
-    ).toEqual([]);
+    ).toEqual(flagged(0));
     connection.receive(resultEnd(query.requestId, 0n, 0n));
     await expect(query.completion).resolves.toMatchObject({
       kind: "result-end",
@@ -4904,6 +5583,21 @@ describe("QwpEgressSession query details", () => {
       { countRows: false },
       queryStats([1, 2, 3, 4], false),
     ],
+    [
+      "omits a designated timestamp that was asked for",
+      { designatedTimestamp: true },
+      undefined,
+    ],
+    [
+      "adds a designated timestamp nobody asked for",
+      { designatedTimestamp: false },
+      designatedTimestamp(0),
+    ],
+    [
+      "names a designated timestamp no result can have",
+      { designatedTimestamp: true },
+      designatedTimestamp(-2),
+    ],
   ] as const)(
     "fails a session whose RESULT_END %s",
     async (_label, options, trailer) => {
@@ -4922,4 +5616,1895 @@ describe("QwpEgressSession query details", () => {
       await session.close();
     },
   );
+
+  describe("service account", () => {
+    // 2-, 3- and 4-byte UTF-8 characters
+    const UNICODE_ACCOUNT = "s\u00e9rvice \u20ac\uD834\uDD1E";
+
+    /**
+     * The bytes a request carries after its bind section when it names
+     * `account` and sets no other flag.
+     */
+    function namingAccount(account: string): number[] {
+      const bytes = Array.from(new TextEncoder().encode(account));
+      // 0x200 as a varint, then the name's length, below 0x80 here
+      return [0x80, 0x04, bytes.length, ...bytes];
+    }
+
+    async function run(
+      connection: VersionedFakeConnection,
+      session: QwpEgressSession,
+      sql: string,
+      reply: (requestId: bigint) => Uint8Array = (requestId) =>
+        execDone(requestId),
+      options: QwpEgressQueryOptions = {},
+    ): Promise<{ tail: number[]; outcome: unknown }> {
+      const query = await session.query(sql, options);
+      const tail = requestTail(connection.sent.at(-1)!, query.requestId, sql);
+      connection.receive(reply(query.requestId));
+      const outcome = await query.completion.catch((caught: unknown) => caught);
+      return { tail, outcome };
+    }
+
+    /** The end of a query whose service account the user may not assume. */
+    const refusal = (requestId: bigint): Uint8Array =>
+      queryError(
+        requestId,
+        "User cannot assume service account",
+        QWP_STATUS.SECURITY_ERROR,
+      );
+
+    it("names the account with every query and takes the one each reports", async () => {
+      // As ASSUME SERVICE ACCOUNT, EXIT SERVICE ACCOUNT and a revoked grant
+      // leave the connection: the session takes the account a query reports
+      // before its completion settles, and names it with the next query.
+      const { connection, session } = await openSession();
+      expect(session.serviceAccount).toBeNull();
+
+      const first = await run(connection, session, "select 1");
+      expect(first.tail).toEqual(namingAccount(""));
+      expect(first.outcome).toMatchObject({ serviceAccount: "" });
+
+      connection.serviceAccountReport = UNICODE_ACCOUNT;
+      const assumed = await run(connection, session, "assume");
+      expect(assumed.tail).toEqual(namingAccount(""));
+      expect(assumed.outcome).toMatchObject({
+        kind: "exec-done",
+        serviceAccount: UNICODE_ACCOUNT,
+      });
+      expect(session.serviceAccount).toBe(UNICODE_ACCOUNT);
+
+      // a result reports it too
+      const selected = await run(connection, session, "select 2", (requestId) =>
+        resultEnd(requestId, 0n),
+      );
+      expect(selected.tail).toEqual(namingAccount(UNICODE_ACCOUNT));
+      expect(selected.outcome).toMatchObject({
+        kind: "result-end",
+        serviceAccount: UNICODE_ACCOUNT,
+      });
+
+      // revoked: the query fails, and the connection runs as the user
+      connection.serviceAccountReport = "";
+      const revoked = await run(connection, session, "select 3", refusal);
+      expect(revoked.tail).toEqual(namingAccount(UNICODE_ACCOUNT));
+      expect(revoked.outcome).toBeInstanceOf(QwpEgressQueryError);
+      expect(revoked.outcome).toMatchObject({
+        status: QWP_STATUS.SECURITY_ERROR,
+        serviceAccount: "",
+      });
+      expect(session.serviceAccount).toBeNull();
+
+      const after = await run(connection, session, "select 4");
+      expect(after.tail).toEqual(namingAccount(""));
+      await session.close();
+    });
+
+    it("keeps an account set while a query runs", async () => {
+      // A running query reports the account it ran as. An account set after
+      // it started is the newer choice: the report must not undo it, or the
+      // next query runs as an account the application switched away from.
+      const { connection, session } = await openSession();
+      const ends: [string, (requestId: bigint) => Uint8Array][] = [
+        ["result-end", (requestId) => resultEnd(requestId, 0n)],
+        ["exec-done", (requestId) => execDone(requestId)],
+        ["query-error", (requestId) => queryError(requestId, "boom")],
+      ];
+      for (const [kind, end] of ends) {
+        // to a service account while the query runs as the user
+        session.setServiceAccount(null);
+        connection.serviceAccountReport = "";
+        const toAccount = await session.query("select 1");
+        session.setServiceAccount("sa");
+        connection.receive(end(toAccount.requestId));
+        const reported = await toAccount.completion.catch(
+          (caught: unknown) => caught,
+        );
+        expect(reported, kind).toMatchObject({ serviceAccount: "" });
+        expect(session.serviceAccount, kind).toBe("sa");
+        connection.serviceAccountReport = "sa";
+        expect((await run(connection, session, "select 2")).tail).toEqual(
+          namingAccount("sa"),
+        );
+
+        // and back to the user while the query runs as "writer"
+        session.setServiceAccount("writer");
+        connection.serviceAccountReport = "writer";
+        const toUser = await session.query("insert into t values (1)");
+        session.setServiceAccount(null);
+        connection.receive(end(toUser.requestId));
+        await toUser.completion.catch(() => undefined);
+        expect(session.serviceAccount, kind).toBeNull();
+        connection.serviceAccountReport = "";
+        expect((await run(connection, session, "select 3")).tail).toEqual(
+          namingAccount(""),
+        );
+      }
+      await session.close();
+    });
+
+    it("takes the account a query reports before the query settles", async () => {
+      // The first reaction to a completion already reads the account the
+      // query reported: here a revoked grant, which leaves the user.
+      const { connection, session } = await openSession();
+      const ends: [string, (requestId: bigint) => Uint8Array][] = [
+        ["result-end", (requestId) => resultEnd(requestId, 0n)],
+        ["exec-done", (requestId) => execDone(requestId)],
+        [
+          "query-error",
+          (requestId) =>
+            queryError(requestId, "revoked", QWP_STATUS.SECURITY_ERROR),
+        ],
+      ];
+      for (const [kind, end] of ends) {
+        session.setServiceAccount("sa");
+        const query = await session.query("select 1");
+        let seen: string | null | undefined;
+        const read = () => {
+          seen = session.serviceAccount;
+        };
+        const settled = query.completion.then(read, read);
+        connection.receive(end(query.requestId));
+        await settled;
+        expect(seen, kind).toBeNull();
+      }
+      await session.close();
+    });
+
+    it("names the account set while a query waits to start", async () => {
+      // The account is taken when the query starts, not when query() is
+      // called: here once SERVER_INFO has arrived.
+      const connection = new VersionedFakeConnection(QWP_EGRESS_MAX_VERSION);
+      const session = createQwpEgressSession(connection);
+      const starting = session.query("select 1");
+      session.setServiceAccount("sa");
+      connection.receive(serverInfo(DETAILS));
+      const query = await starting;
+      expect(
+        requestTail(connection.sent[0], query.requestId, "select 1"),
+      ).toEqual(namingAccount("sa"));
+      connection.serviceAccountReport = "sa";
+      connection.receive(execDone(query.requestId));
+      await query.completion;
+
+      // Its report counts, too: the user may not assume the account set, and
+      // the session runs as the user again.
+      const refusing = session.query("select 2");
+      session.setServiceAccount("sb");
+      const refused = await refusing;
+      expect(
+        requestTail(connection.sent[1], refused.requestId, "select 2"),
+      ).toEqual(namingAccount("sb"));
+      connection.serviceAccountReport = "";
+      connection.receive(
+        queryError(refused.requestId, "refused", QWP_STATUS.SECURITY_ERROR),
+      );
+      await expect(refused.completion).rejects.toThrow("refused");
+      expect(session.serviceAccount).toBeNull();
+      await session.close();
+    });
+
+    it("keeps an account set while a query that names its own waits to start", async () => {
+      // The query chose its account when query() was called, so the account
+      // set since is the newer choice, as one set while a query runs is. The
+      // query still runs as the account it names, but its report must not make
+      // that the session's.
+      const { connection, session } = await openSession();
+      for (const [named, onWire] of [
+        ["sb", "sb"],
+        [null, ""],
+      ] as const) {
+        session.setServiceAccount("before");
+        const starting = session.query("select 1", { serviceAccount: named });
+        session.setServiceAccount("sa");
+        const query = await starting;
+        expect(
+          requestTail(connection.sent.at(-1)!, query.requestId, "select 1"),
+        ).toEqual(namingAccount(onWire));
+        connection.serviceAccountReport = onWire;
+        connection.receive(execDone(query.requestId));
+        await expect(query.completion).resolves.toMatchObject({
+          serviceAccount: onWire,
+        });
+        expect(session.serviceAccount, String(named)).toBe("sa");
+        connection.serviceAccountReport = "sa";
+        expect((await run(connection, session, "select 2")).tail).toEqual(
+          namingAccount("sa"),
+        );
+      }
+      await session.close();
+    });
+
+    it("keeps the account when the server reports none", async () => {
+      // The baseline QUERY_ERROR of a request the server did not read changed
+      // no account.
+      const { connection, session } = await openSession();
+      session.setServiceAccount("sa");
+      const query = await session.query("select 1");
+      connection.receiveAsIs(
+        queryError(query.requestId, "incomplete varint: buffer underflow"),
+      );
+      const error = await query.completion.catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(QwpEgressQueryError);
+      expect(error).toMatchObject({ serviceAccount: undefined });
+      expect(session.serviceAccount).toBe("sa");
+
+      connection.serviceAccountReport = "sa";
+      expect((await run(connection, session, "select 2")).tail).toEqual(
+        namingAccount("sa"),
+      );
+      await session.close();
+    });
+
+    it("reports the account on the error of a query cancelled as its result ends", async () => {
+      // The server had ended the result before it read the CANCEL, so the
+      // client makes the error. It carries the account RESULT_END reported, as
+      // the QUERY_ERROR of a server that honoured the CANCEL does.
+      const { connection, session } = await openSession();
+      const query = await session.query("select * from x", {
+        serviceAccount: "sa",
+      });
+      await query.cancel();
+      connection.serviceAccountReport = "sa";
+      connection.receive(firstResultBatch(query.requestId));
+      connection.receive(resultEnd(query.requestId));
+      const error = await query.completion.catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(QwpEgressQueryError);
+      expect(error).toMatchObject({
+        status: QWP_STATUS.CANCELLED,
+        position: undefined,
+        serviceAccount: "sa",
+      });
+      expect(session.serviceAccount).toBe("sa");
+      await session.close();
+    });
+
+    it.each([
+      [
+        "a result",
+        "select 1",
+        { serviceAccount: "sa" },
+        null,
+        (requestId: bigint) => resultEnd(requestId, 0n),
+        "sa",
+      ],
+      [
+        "a cancelled query",
+        "select 1",
+        { serviceAccount: "sa" },
+        null,
+        (requestId: bigint) =>
+          queryError(requestId, "cancelled", QWP_STATUS.CANCELLED),
+        "sa",
+      ],
+      [
+        // of a connection that a browser's cookie opened as the account
+        "a cancelled query that names none",
+        "select 1",
+        {},
+        null,
+        (requestId: bigint) =>
+          queryError(requestId, "cancelled", QWP_STATUS.CANCELLED),
+        "sa",
+      ],
+      [
+        "an ASSUME",
+        "assume service account sa",
+        {},
+        null,
+        (requestId: bigint) => execDone(requestId),
+        "sa",
+      ],
+      [
+        "an EXIT",
+        "exit service account sa",
+        {},
+        "sa",
+        (requestId: bigint) => execDone(requestId),
+        null,
+      ],
+    ] as const)(
+      "takes the account %s reports once its consumer has left",
+      async (_kind, sql, options, before, end, after) => {
+        // Leaving iteration abandons the query while the server still runs it.
+        // The next query waits for it to drain, and runs as the account it
+        // leaves, whether or not anybody still reads its outcome.
+        const { connection, session } = await openSession();
+        session.setServiceAccount(before);
+        const left = await session.query(sql, options);
+        const outcome = left.completion.catch((caught: unknown) => caught);
+        await left[Symbol.asyncIterator]().return!();
+        await expect(outcome).resolves.toBeInstanceOf(
+          QwpEgressQueryAbandonedError,
+        );
+        expect(session.serviceAccount).toBe(before);
+
+        const starting = session.query("select 2");
+        connection.serviceAccountReport = after ?? "";
+        connection.receive(end(left.requestId));
+        const next = await starting;
+        expect(session.serviceAccount).toBe(after);
+        expect(
+          requestTail(connection.sent.at(-1)!, next.requestId, "select 2"),
+        ).toEqual(namingAccount(after ?? ""));
+        connection.receive(execDone(next.requestId));
+        await next.completion;
+        await session.close();
+      },
+    );
+
+    it.each(["leaving iteration", "its timeout"] as const)(
+      "reports a refused account with the next query when %s released the first",
+      async (released) => {
+        // The grant was revoked, and the query that finds out has no consumer
+        // left to tell. Taking the user's account it reports would run the
+        // next statement, an INSERT here, as the user without a word.
+        vi.useFakeTimers();
+        try {
+          const { connection, session } = await openSession();
+          const byTimeout = released === "its timeout";
+          session.setServiceAccount("sa");
+          const refused = await session.query(
+            "select 1",
+            byTimeout ? { timeoutMs: 25 } : {},
+          );
+          const outcome = refused.completion.catch((caught: unknown) => caught);
+          // The timeout releases its caller after the grace period.
+          if (byTimeout) await vi.advanceTimersByTimeAsync(25 + 5_000);
+          else await refused[Symbol.asyncIterator]().return!();
+          await expect(outcome).resolves.toBeInstanceOf(
+            byTimeout
+              ? QwpEgressQueryTimeoutError
+              : QwpEgressQueryAbandonedError,
+          );
+
+          const sql = "insert into t values (1)";
+          const starting = session.query(sql);
+          connection.serviceAccountReport = "";
+          connection.receive(refusal(refused.requestId));
+          const next = await starting;
+          expect(session.serviceAccount).toBe("sa");
+          expect(
+            requestTail(connection.sent.at(-1)!, next.requestId, sql),
+          ).toEqual(namingAccount("sa"));
+          connection.receive(refusal(next.requestId));
+          await expect(next.completion).rejects.toMatchObject({
+            name: "QwpEgressQueryError",
+            status: QWP_STATUS.SECURITY_ERROR,
+            message: "User cannot assume service account",
+            serviceAccount: "",
+          });
+
+          // This refusal reached a caller, so the session runs as the user.
+          expect(session.serviceAccount).toBeNull();
+          expect((await run(connection, session, "select 2")).tail).toEqual(
+            namingAccount(""),
+          );
+          await session.close();
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    /** Runs a query that is refused the session's account, and leaves it unread. */
+    async function refuseUnread(
+      connection: VersionedFakeConnection,
+      session: QwpEgressSession,
+    ): Promise<QwpEgressQuery> {
+      const refused = await session.query("select 1");
+      connection.serviceAccountReport = "";
+      connection.receive(refusal(refused.requestId));
+      await vi.waitFor(() => expect(refused.isDone()).toBe(true));
+      return refused;
+    }
+
+    it.each<[string, (query: QwpEgressQuery) => unknown]>([
+      ["nobody consumes the query", () => undefined],
+      [
+        "its iterator is closed unread",
+        (query) => query[Symbol.asyncIterator]().return!(),
+      ],
+      [
+        "a stream over it is destroyed unread",
+        async (query) => {
+          const stream = Readable.from(query);
+          stream.destroy();
+          await once(stream, "close");
+        },
+      ],
+    ])("keeps a refused account when %s", async (_how, leave) => {
+      // The refusal has arrived, but its consumer leaves without it, and hears
+      // no more of it than one that left before. The session used to run the
+      // next statement, an INSERT here, as the user all the same.
+      const { connection, session } = await openSession();
+      session.setServiceAccount("sa");
+      await leave(await refuseUnread(connection, session));
+      expect(session.serviceAccount).toBe("sa");
+
+      const sql = "insert into t values (1)";
+      const next = await run(connection, session, sql, refusal);
+      expect(next.tail).toEqual(namingAccount("sa"));
+      expect(next.outcome).toMatchObject({
+        name: "QwpEgressQueryError",
+        status: QWP_STATUS.SECURITY_ERROR,
+        serviceAccount: "",
+      });
+
+      // This refusal reached a caller, so the session runs as the user.
+      expect(session.serviceAccount).toBeNull();
+      expect((await run(connection, session, "select 2")).tail).toEqual(
+        namingAccount(""),
+      );
+      await session.close();
+    });
+
+    it("keeps a refused account after a wait that ended before the refusal", async () => {
+      const { connection, session } = await openSession();
+      session.setServiceAccount("sa");
+      const refused = await session.query("select 1");
+      await expect(refused.awaitCompletion(1)).resolves.toBe(false);
+      connection.receive(refusal(refused.requestId));
+      await vi.waitFor(() => expect(refused.isDone()).toBe(true));
+      expect(session.serviceAccount).toBe("sa");
+      await session.close();
+    });
+
+    it.each<[string, (query: QwpEgressQuery) => Promise<unknown>]>([
+      ["iteration throws", (query) => query[Symbol.asyncIterator]().next()],
+      ["completion rejects", (query) => query.completion],
+      ["awaitCompletion() throws", (query) => query.awaitCompletion(60_000)],
+    ])("gives up a refused account once %s", async (_how, read) => {
+      // Whether the consumer already waits when the refusal arrives, or reads
+      // it later, the session runs as the user by the time it has the error.
+      for (const waiting of [true, false]) {
+        const { connection, session } = await openSession();
+        session.setServiceAccount("sa");
+        let reading: Promise<unknown>;
+        if (waiting) {
+          const refused = await session.query("select 1");
+          reading = read(refused);
+          connection.receive(refusal(refused.requestId));
+        } else {
+          const refused = await refuseUnread(connection, session);
+          expect(session.serviceAccount).toBe("sa");
+          reading = read(refused);
+        }
+        const heard = await reading.catch((error: unknown) => ({
+          error,
+          account: session.serviceAccount,
+        }));
+        expect(heard).toEqual({
+          error: expect.any(QwpEgressQueryError),
+          account: null,
+        });
+        expect((await run(connection, session, "select 2")).tail).toEqual(
+          namingAccount(""),
+        );
+        await session.close();
+      }
+    });
+
+    it("keeps a refused account until somebody asks a views query how it ended", async () => {
+      const { connection, session } = await openSession();
+      session.setServiceAccount("sa");
+      const refused = await session.queryViews("select 1", () => undefined);
+      connection.receive(refusal(refused.requestId));
+      await vi.waitFor(() => expect(refused.isDone()).toBe(true));
+      expect(session.serviceAccount).toBe("sa");
+
+      await expect(refused.completion).rejects.toBeInstanceOf(
+        QwpEgressQueryError,
+      );
+      expect(session.serviceAccount).toBeNull();
+      await session.close();
+    });
+
+    it("does not let a refusal read late undo what settled the account since", async () => {
+      const { connection, session } = await openSession();
+      const read = (refused: QwpEgressQuery) =>
+        expect(refused.completion).rejects.toBeInstanceOf(QwpEgressQueryError);
+
+      // The application chose the account again.
+      session.setServiceAccount("sa");
+      let refused = await refuseUnread(connection, session);
+      session.setServiceAccount("sa");
+      await read(refused);
+      expect(session.serviceAccount).toBe("sa");
+
+      // The server took the account after all.
+      refused = await refuseUnread(connection, session);
+      connection.serviceAccountReport = "sa";
+      await run(connection, session, "select 2");
+      await read(refused);
+      expect(session.serviceAccount).toBe("sa");
+
+      // The refusal was read from the next query, a statement assumed the
+      // account again, and that was refused too, which nobody has read yet.
+      refused = await refuseUnread(connection, session);
+      await run(connection, session, "select 2", refusal);
+      expect(session.serviceAccount).toBeNull();
+      connection.serviceAccountReport = "sa";
+      await run(connection, session, "assume service account sa");
+      const later = await refuseUnread(connection, session);
+      await read(refused);
+      expect(session.serviceAccount).toBe("sa");
+      await read(later);
+      expect(session.serviceAccount).toBeNull();
+      await session.close();
+    });
+
+    it("keeps its account when a query refused another one has no consumer left", async () => {
+      // The refused account is the query's own, so the session goes on as the
+      // one it had, not as the user the server reports.
+      const { connection, session } = await openSession();
+      session.setServiceAccount("sa");
+      const refused = await session.query("select 1", { serviceAccount: "sb" });
+      refused.completion.catch(() => undefined);
+      await refused[Symbol.asyncIterator]().return!();
+      const starting = session.query("select 2");
+      connection.serviceAccountReport = "";
+      connection.receive(
+        queryError(refused.requestId, "refused", QWP_STATUS.SECURITY_ERROR),
+      );
+      const next = await starting;
+      expect(session.serviceAccount).toBe("sa");
+      expect(
+        requestTail(connection.sent.at(-1)!, next.requestId, "select 2"),
+      ).toEqual(namingAccount("sa"));
+      await session.close();
+    });
+
+    it("keeps its account when a query is refused the one its options name", async () => {
+      // The caller hears of the refusal, which is about the query's account
+      // alone. Taking the user's, which the server reports, would run the next
+      // statement, an INSERT here, with the user's rights, although nothing
+      // refused the session's account.
+      const { connection, session } = await openSession();
+      session.setServiceAccount("sa");
+      connection.serviceAccountReport = "";
+      const refused = await run(connection, session, "select 1", refusal, {
+        serviceAccount: "sb",
+      });
+      expect(refused.tail).toEqual(namingAccount("sb"));
+      expect(refused.outcome).toBeInstanceOf(QwpEgressQueryError);
+      expect(refused.outcome).toMatchObject({
+        status: QWP_STATUS.SECURITY_ERROR,
+        serviceAccount: "",
+      });
+      expect(session.serviceAccount).toBe("sa");
+      connection.serviceAccountReport = "sa";
+      expect(
+        (await run(connection, session, "insert into t values (1)")).tail,
+      ).toEqual(namingAccount("sa"));
+
+      // So does a query that names the session's own account. The next one that
+      // takes it from the session is refused in turn, and only then does the
+      // session run as the user.
+      connection.serviceAccountReport = "";
+      await run(connection, session, "select 2", refusal, {
+        serviceAccount: "sa",
+      });
+      expect(session.serviceAccount).toBe("sa");
+      const own = await run(connection, session, "select 3", refusal);
+      expect(own.tail).toEqual(namingAccount("sa"));
+      expect(own.outcome).toMatchObject({ status: QWP_STATUS.SECURITY_ERROR });
+      expect(session.serviceAccount).toBeNull();
+      await session.close();
+    });
+
+    it("runs as the account a failed query's options named unless it was refused", async () => {
+      // The server ran the query as that account, so the session goes on as it,
+      // as after a query that succeeds. Null is the account the connection
+      // opened as, the user here, which the server reports as "".
+      const { connection, session } = await openSession();
+      for (const [named, after] of [
+        ["sb", "sb"],
+        [null, null],
+      ] as const) {
+        session.setServiceAccount("sa");
+        connection.serviceAccountReport = named ?? "";
+        const failed = await run(
+          connection,
+          session,
+          "select nosuch",
+          (requestId) =>
+            queryError(requestId, "Invalid column", QWP_STATUS.PARSE_ERROR),
+          { serviceAccount: named },
+        );
+        expect(failed.tail).toEqual(namingAccount(named ?? ""));
+        expect(failed.outcome).toBeInstanceOf(QwpEgressQueryError);
+        expect(session.serviceAccount).toBe(after);
+      }
+      await session.close();
+    });
+
+    it("takes the account a statement leaves whatever account its options name", async () => {
+      // An ASSUME or EXIT reports another account than the one it ran as, as a
+      // refused query does, but it succeeded, and the connection runs as the
+      // reported account.
+      const { connection, session } = await openSession();
+      for (const [sql, after] of [
+        ["assume service account sc", "sc"],
+        ["exit service account sb", null],
+      ] as const) {
+        session.setServiceAccount("sa");
+        connection.serviceAccountReport = after ?? "";
+        const statement = await run(connection, session, sql, undefined, {
+          serviceAccount: "sb",
+        });
+        expect(statement.tail).toEqual(namingAccount("sb"));
+        expect(statement.outcome).toMatchObject({
+          kind: "exec-done",
+          serviceAccount: after ?? "",
+        });
+        expect(session.serviceAccount).toBe(after);
+        expect((await run(connection, session, "select 1")).tail).toEqual(
+          namingAccount(after ?? ""),
+        );
+      }
+      await session.close();
+    });
+
+    /**
+     * Starts "select 2" while the CANCEL of an earlier query is still being
+     * written. Frames leave one after another, so its request has not been
+     * sent when this returns, although nothing else holds it. `release()`
+     * lets the CANCEL finish.
+     */
+    async function startBehindCancel(version?: number) {
+      const { connection, session } = await openSession(DETAILS, version);
+      const left = await session.query("select 1");
+      left.completion.catch(() => undefined);
+      let finishCancel!: () => void;
+      connection.onSend = (payload) =>
+        payload[0] === QWP_EGRESS_MESSAGE.CANCEL
+          ? new Promise<void>((resolve) => {
+              finishCancel = resolve;
+            })
+          : Promise.resolve();
+      const leaving = left[Symbol.asyncIterator]().return!();
+      await vi.waitFor(() => expect(connection.sent).toHaveLength(2));
+      connection.receive(
+        queryError(left.requestId, "cancelled", QWP_STATUS.CANCELLED),
+      );
+      const starting = session.query("select 2");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(connection.sent).toHaveLength(2);
+      const release = async () => {
+        finishCancel();
+        await leaving;
+      };
+      return { connection, session, starting, release };
+    }
+
+    it("names the account set while a request waits for an earlier frame", async () => {
+      const { connection, session, starting, release } =
+        await startBehindCancel();
+      session.setServiceAccount("sa");
+      await release();
+      const query = await starting;
+      expect(
+        requestTail(connection.sent[2], query.requestId, "select 2"),
+      ).toEqual(namingAccount("sa"));
+      connection.serviceAccountReport = "sa";
+      connection.receive(execDone(query.requestId));
+      await query.completion;
+      expect(session.serviceAccount).toBe("sa");
+      await session.close();
+    });
+
+    it("withdraws a waiting request whose endpoint cannot name the account set", async () => {
+      // The endpoint could run the query when it started, as the user, and
+      // cannot run it as the account set since. Only the query fails: encoding
+      // its request all the same would fail the session, which has no reconnect
+      // to recover with.
+      const { connection, session, starting, release } =
+        await startBehindCancel(QWP_VERSION);
+      session.setServiceAccount("sa");
+      await release();
+      const query = await starting;
+      await expect(query.completion).rejects.toMatchObject({
+        name: "QwpEgressServiceAccountUnsupportedError",
+        serviceAccount: "sa",
+      });
+      expect(connection.sent).toHaveLength(2);
+
+      session.setServiceAccount(null);
+      const next = await run(connection, session, "select 3");
+      expect(next.tail).toEqual([]);
+      expect(next.outcome).toMatchObject({ kind: "exec-done" });
+      expect(connection.closeCalls).toEqual([]);
+      await session.close();
+    });
+
+    it("runs a query as the account its options name", async () => {
+      const { connection, session } = await openSession();
+      session.setServiceAccount("sa");
+      // another account, which the session then runs as, as the server reports
+      connection.serviceAccountReport = "sb";
+      const other = await run(connection, session, "select 1", undefined, {
+        serviceAccount: "sb",
+      });
+      expect(other.tail).toEqual(namingAccount("sb"));
+      expect(session.serviceAccount).toBe("sb");
+      // null and "" name the user
+      connection.serviceAccountReport = "";
+      for (const serviceAccount of [null, ""]) {
+        session.setServiceAccount("sb");
+        const user = await run(connection, session, "select 2", undefined, {
+          serviceAccount,
+        });
+        expect(user.tail).toEqual(namingAccount(""));
+        expect(session.serviceAccount).toBeNull();
+      }
+      // undefined names the session's
+      session.setServiceAccount("sa");
+      connection.serviceAccountReport = "sa";
+      const own = await run(connection, session, "select 3", undefined, {
+        serviceAccount: undefined,
+      });
+      expect(own.tail).toEqual(namingAccount("sa"));
+      await session.close();
+    });
+
+    it("validates the account before anything is sent", async () => {
+      const { connection, session } = await openSession();
+      for (const bad of [42, {}, "a\uD800", "\uDC00b"]) {
+        expect(() => session.setServiceAccount(bad as string)).toThrow(
+          TypeError,
+        );
+        await expect(
+          session.query("select 1", { serviceAccount: bad as string }),
+        ).rejects.toThrow(TypeError);
+      }
+      expect(connection.sent).toEqual([]);
+      session.setServiceAccount("sa");
+      session.setServiceAccount("");
+      expect(session.serviceAccount).toBeNull();
+      session.setServiceAccount("sa");
+      session.setServiceAccount(null);
+      expect(session.serviceAccount).toBeNull();
+      await session.close();
+    });
+
+    it("refuses an account a server cannot read before sending anything", async () => {
+      // A version 1 connection, or one without QUERY_FLAGS, would run the
+      // query as the user. Such a session names no account, the user's
+      // included, and runs queries as the user once it no longer names one.
+      for (const [capabilities, version] of [
+        [DETAILS, QWP_VERSION],
+        [QWP_EGRESS_CAPABILITY.QUERY_DETAILS, QWP_EGRESS_MAX_VERSION],
+      ] as const) {
+        const { connection, session } = await openSession(
+          capabilities,
+          version,
+        );
+        session.setServiceAccount("sa");
+        const refused = await session
+          .query("select 1")
+          .catch((caught: unknown) => caught);
+        expect(refused).toBeInstanceOf(QwpEgressServiceAccountUnsupportedError);
+        expect(refused).toMatchObject({
+          name: "QwpEgressServiceAccountUnsupportedError",
+          serviceAccount: "sa",
+          message: expect.stringContaining("QWP version 3 and QUERY_FLAGS"),
+        });
+        await expect(
+          session.query("select 1", { serviceAccount: "sb" }),
+        ).rejects.toBeInstanceOf(QwpEgressServiceAccountUnsupportedError);
+        expect(connection.sent).toEqual([]);
+        expect(session.serviceAccount).toBe("sa");
+
+        // Null and "" name the account the connection opened as, which needs
+        // no account on the wire, whatever account the session holds.
+        for (const serviceAccount of [null, ""] as const) {
+          const asOpened = await session.query("select 1", { serviceAccount });
+          expect(
+            requestTail(
+              connection.sent.at(-1)!,
+              asOpened.requestId,
+              "select 1",
+            ),
+          ).toEqual([]);
+          connection.receive(execDone(asOpened.requestId));
+          await asOpened.completion;
+          expect(session.serviceAccount).toBe("sa");
+        }
+
+        session.setServiceAccount(null);
+        // A name in the query's options is refused as the session's is.
+        await expect(
+          session.query("select 1", { serviceAccount: "sb" }),
+        ).rejects.toBeInstanceOf(QwpEgressServiceAccountUnsupportedError);
+        const query = await session.query("select 1");
+        expect(
+          requestTail(connection.sent.at(-1)!, query.requestId, "select 1"),
+        ).toEqual([]);
+        connection.receive(execDone(query.requestId));
+        await expect(query.completion).resolves.not.toHaveProperty(
+          "serviceAccount",
+        );
+        await session.close();
+      }
+    });
+
+    it("fails a session whose terminal frame lacks the account or garbles it", async () => {
+      for (const trailer of [
+        undefined,
+        // a length that runs past the frame
+        (writer: QwpByteWriter) => void writeQwpVarint(writer, 3),
+        // not UTF-8
+        (writer: QwpByteWriter) => {
+          writeQwpVarint(writer, 1);
+          writer.writeUint8(0xff);
+        },
+      ]) {
+        const { connection, session } = await openSession();
+        const query = await session.query("select 1");
+        connection.receiveAsIs(execDone(query.requestId, 1n, trailer));
+        await expect(query.completion).rejects.toBeInstanceOf(QwpProtocolError);
+        await session.close();
+      }
+    });
+  });
+
+  describe("variables", () => {
+    // 2-, 3- and 4-byte UTF-8 characters
+    const VARIABLES = "@lo := 10, @sym := 's\u00e9\u20ac\uD834\uDD1E'";
+
+    /**
+     * The bytes a request carries after its bind section when it declares
+     * `variables` and sets no other flag but the service account's.
+     */
+    function declaring(variables: string): number[] {
+      const bytes = Array.from(new TextEncoder().encode(variables));
+      expect(bytes.length).toBeLessThan(0x80);
+      // 0x600 as a varint, the user's empty account, then the variables
+      return [0x80, 0x0c, 0x00, bytes.length, ...bytes];
+    }
+
+    /**
+     * A QUERY_ERROR that ends with the trailers a request that declares
+     * variables gets: the position when asked for, the user's account, and
+     * where the error lies.
+     */
+    function errorIn(
+      requestId: bigint,
+      source: number,
+      position?: number,
+    ): Uint8Array {
+      return withTrailer(
+        queryError(
+          requestId,
+          "unexpected token [,]",
+          QWP_STATUS.PARSE_ERROR,
+          position,
+          "",
+        ),
+        (writer) => writer.writeUint8(source),
+      );
+    }
+
+    it("declares the variables after the service account, and none for no text", async () => {
+      const { connection, session } = await openSession();
+      const declared = await session.query("select @lo", {
+        variables: VARIABLES,
+      });
+      expect(
+        requestTail(connection.sent.at(-1)!, declared.requestId, "select @lo"),
+      ).toEqual(declaring(VARIABLES));
+      connection.receive(execDone(declared.requestId));
+      await declared.completion;
+
+      for (const variables of [undefined, null, ""]) {
+        const none = await session.query("select 1", { variables });
+        expect(
+          requestTail(connection.sent.at(-1)!, none.requestId, "select 1"),
+          String(variables),
+        ).toEqual([0x80, 0x04, 0x00]);
+        connection.receive(execDone(none.requestId));
+        await none.completion;
+      }
+      await session.close();
+    });
+
+    it("validates the variables before anything is sent", async () => {
+      const { connection, session } = await openSession();
+      for (const bad of [42, {}, "@a := 'x\uD800'", "\uDC00"]) {
+        await expect(
+          session.query("select 1", { variables: bad as string }),
+        ).rejects.toThrow(TypeError);
+      }
+      expect(connection.sent).toEqual([]);
+      await session.close();
+    });
+
+    it("refuses variables a server cannot read before sending anything", async () => {
+      // A version 1 connection, or one without QUERY_FLAGS, would run the
+      // query without them.
+      for (const [capabilities, version] of [
+        [DETAILS, QWP_VERSION],
+        [QWP_EGRESS_CAPABILITY.QUERY_DETAILS, QWP_EGRESS_MAX_VERSION],
+      ] as const) {
+        const { connection, session } = await openSession(
+          capabilities,
+          version,
+        );
+        const refused = await session
+          .query("select @lo", { variables: VARIABLES })
+          .catch((caught: unknown) => caught);
+        expect(refused).toBeInstanceOf(QwpEgressVariablesUnsupportedError);
+        expect(refused).toMatchObject({
+          name: "QwpEgressVariablesUnsupportedError",
+          message: expect.stringContaining("QWP version 3 and QUERY_FLAGS"),
+        });
+        expect(connection.sent).toEqual([]);
+
+        // a query that declares none runs there, without the flag
+        const query = await session.query("select 1", { variables: "" });
+        expect(
+          requestTail(connection.sent.at(-1)!, query.requestId, "select 1"),
+        ).toEqual([]);
+        connection.receive(execDone(query.requestId));
+        await query.completion;
+        await session.close();
+      }
+    });
+
+    it("reports where an error lies", async () => {
+      const { connection, session } = await openSession();
+      for (const source of [QWP_ERROR_SOURCE.VARIABLES, QWP_ERROR_SOURCE.SQL]) {
+        for (const errorPosition of [true, false]) {
+          const query = await session.query("select @lo", {
+            variables: VARIABLES,
+            errorPosition,
+          });
+          connection.receiveAsIs(
+            errorIn(query.requestId, source, errorPosition ? 7 : undefined),
+          );
+          const error = await query.completion.catch(
+            (caught: unknown) => caught,
+          );
+          expect(error).toBeInstanceOf(QwpEgressQueryError);
+          expect(error).toMatchObject({
+            status: QWP_STATUS.PARSE_ERROR,
+            message: "unexpected token [,]",
+            serviceAccount: "",
+            errorSource: source,
+          });
+          if (errorPosition) expect(error).toHaveProperty("position", 7);
+          else expect(error).not.toHaveProperty("position", 7);
+        }
+      }
+      // An error of a query that declares none carries no source.
+      const plain = await session.query("select 1", { errorPosition: true });
+      connection.receive(
+        queryError(plain.requestId, "boom", QWP_STATUS.PARSE_ERROR, 7),
+      );
+      const error = await plain.completion.catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(QwpEgressQueryError);
+      expect((error as QwpEgressQueryError).errorSource).toBeUndefined();
+      await session.close();
+    });
+
+    it("fails a session whose QUERY_ERROR lacks where the error lies, or names no source", async () => {
+      for (const trailer of [
+        undefined,
+        (writer: QwpByteWriter) => void writer.writeUint8(2),
+      ]) {
+        const { connection, session } = await openSession();
+        const query = await session.query("select @lo", {
+          variables: VARIABLES,
+        });
+        const frame = queryError(
+          query.requestId,
+          "boom",
+          QWP_STATUS.PARSE_ERROR,
+          undefined,
+          "",
+        );
+        connection.receiveAsIs(trailer ? withTrailer(frame, trailer) : frame);
+        await expect(query.completion).rejects.toBeInstanceOf(QwpProtocolError);
+        await session.close();
+      }
+    });
+  });
+});
+
+/** A QWP frame of the given version, as a version 3 query connection gets. */
+function versionedFrame(
+  payload: Uint8Array,
+  version: number,
+  flags = 0,
+  tableCount = 0,
+): Uint8Array {
+  const writer = new QwpByteWriter(QWP_HEADER_SIZE + payload.length);
+  writeQwpFrameHeader(writer, {
+    version,
+    flags,
+    tableCount,
+    payloadLength: payload.length,
+  });
+  writer.writeBytes(payload);
+  return writer.toUint8Array();
+}
+
+/** The row of `intervalAndNullBatch()` whose INTERVAL is NULL. */
+const isNullIntervalRow = (row: number): boolean => row % 3 === 1;
+
+/**
+ * A first RESULT_BATCH of a version 3 connection, of three columns: LONG `x`
+ * holding the row number, NULL `n`, and INTERVAL `i` in `unit`, NULL in every
+ * row `isNullIntervalRow()` names and from 10 times the row to that plus 9 in
+ * the others.
+ */
+function intervalAndNullBatch(
+  rows: number,
+  unit: number,
+  requestId = 0n,
+  version = 3,
+): Uint8Array {
+  const payload = new QwpByteWriter();
+  payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(requestId);
+  writeQwpVarint(payload, 0); // batch sequence
+  writeQwpVarint(payload, 0); // empty dictionary delta start
+  writeQwpVarint(payload, 0); // empty dictionary delta count
+  writeQwpVarint(payload, 0); // table name
+  writeQwpVarint(payload, rows);
+  writeQwpVarint(payload, 3); // columns
+  writeString(payload, "x");
+  payload.writeUint8(QWP_COLUMN_TYPE.LONG);
+  writeString(payload, "n");
+  payload.writeUint8(QWP_COLUMN_TYPE.NULL);
+  writeString(payload, "i");
+  payload.writeUint8(QWP_COLUMN_TYPE.INTERVAL);
+  // x: no NULLs
+  payload.writeUint8(0);
+  for (let row = 0; row < rows; row++) payload.writeBigInt64(BigInt(row));
+  // n: nothing at all
+  // i: the null bitmap, the unit, then the bounds of each non-NULL value
+  const nulls = new Uint8Array(Math.ceil(rows / 8));
+  let hasNulls = false;
+  for (let row = 0; row < rows; row++) {
+    if (isNullIntervalRow(row)) {
+      nulls[row >> 3] |= 1 << (row & 7);
+      hasNulls = true;
+    }
+  }
+  if (hasNulls) payload.writeUint8(1).writeBytes(nulls);
+  else payload.writeUint8(0);
+  payload.writeUint8(unit);
+  for (let row = 0; row < rows; row++) {
+    if (isNullIntervalRow(row)) continue;
+    payload.writeBigInt64(BigInt(row * 10)).writeBigInt64(BigInt(row * 10 + 9));
+  }
+  return versionedFrame(
+    payload.toUint8Array(),
+    version,
+    QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+    1,
+  );
+}
+
+/** The type details of `typeDetailsBatch()`, the bytes its descriptors end with. */
+interface TypeDetails {
+  /** The precision of DECIMAL64 `d`. */
+  d?: number;
+  /** The precision of DECIMAL256 `e`. */
+  e?: number;
+  /** The dimensions of DOUBLE_ARRAY `a`. */
+  a?: number;
+  /** The dimensions of LONG_ARRAY `w`. */
+  w?: number;
+}
+
+const VERSION_3_TYPE_DETAILS: TypeDetails = { d: 10, e: 76, a: 2, w: 0 };
+
+/**
+ * A RESULT_BATCH of three rows, as QuestDB sends it on a connection that
+ * negotiated `version`: STRING `s` and VARCHAR `v` holding "", NULL and
+ * "héllo", where version 1 sends `s` as VARCHAR; DECIMAL64 `d` of scale 2
+ * holding 123.45, NULL and -0.01; DECIMAL256 `e` of scale 0 holding 7, then
+ * NULLs; DOUBLE_ARRAY `a`, NULL in every row; LONG_ARRAY `w`, NULL but for a
+ * one-element array of 5 in row 2; and INT `i` holding 1, 2 and 3. The
+ * descriptors of `d`, `e`, `a` and `w` end with `details`, those it has.
+ * Only the first batch of a query, `batchSequence` 0, carries the schema.
+ */
+function typeDetailsBatch(
+  version: number,
+  details: TypeDetails,
+  batchSequence = 0,
+): Uint8Array {
+  const payload = new QwpByteWriter();
+  payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(0n);
+  writeQwpVarint(payload, batchSequence);
+  writeQwpVarint(payload, 0); // empty dictionary delta start
+  writeQwpVarint(payload, 0); // empty dictionary delta count
+  writeQwpVarint(payload, 0); // table name
+  writeQwpVarint(payload, 3); // rows
+  if (batchSequence === 0) {
+    const columns: [string, number, number | undefined][] = [
+      [
+        "s",
+        version === 3 ? QWP_COLUMN_TYPE.STRING : QWP_COLUMN_TYPE.VARCHAR,
+        undefined,
+      ],
+      ["v", QWP_COLUMN_TYPE.VARCHAR, undefined],
+      ["d", QWP_COLUMN_TYPE.DECIMAL64, details.d],
+      ["e", QWP_COLUMN_TYPE.DECIMAL256, details.e],
+      ["a", QWP_COLUMN_TYPE.DOUBLE_ARRAY, details.a],
+      ["w", QWP_COLUMN_TYPE.LONG_ARRAY, details.w],
+      ["i", QWP_COLUMN_TYPE.INT, undefined],
+    ];
+    writeQwpVarint(payload, columns.length);
+    for (const [name, type, detail] of columns) {
+      writeString(payload, name);
+      payload.writeUint8(type);
+      if (detail !== undefined) payload.writeUint8(detail);
+    }
+  }
+  // s and v: row 1 NULL, the offsets, then the bytes of "" and "héllo"
+  for (let column = 0; column < 2; column++) {
+    payload.writeUint8(1).writeUint8(0b010);
+    payload.writeUint32(0).writeUint32(0).writeUint32(6);
+    payload.writeUtf8("héllo");
+  }
+  // d: row 1 NULL, the scale, the values
+  payload.writeUint8(1).writeUint8(0b010).writeUint8(2);
+  payload.writeBigInt64(12345n).writeBigInt64(-1n);
+  // e: rows 1 and 2 NULL, the scale, four words per value
+  payload.writeUint8(1).writeUint8(0b110).writeUint8(0);
+  payload.writeBigInt64(7n).writeBigInt64(0n).writeBigInt64(0n);
+  payload.writeBigInt64(0n);
+  // a: every row NULL, so no values
+  payload.writeUint8(1).writeUint8(0b111);
+  // w: rows 0 and 1 NULL, then one dimension of length 1
+  payload.writeUint8(1).writeUint8(0b011);
+  payload.writeUint8(1).writeInt32(1).writeBigInt64(5n);
+  // i: no NULLs
+  payload.writeUint8(0).writeInt32(1).writeInt32(2).writeInt32(3);
+  return versionedFrame(
+    payload.toUint8Array(),
+    version,
+    QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+    1,
+  );
+}
+
+/**
+ * The columns `decode()` makes of `typeDetailsBatch()`, with the type details
+ * a version 3 schema adds.
+ */
+function expectedTypeDetailsColumns(version: number) {
+  const strings = ["", null, "héllo"];
+  const isVersion3 = version === 3;
+  return [
+    {
+      name: "s",
+      type: isVersion3 ? QWP_COLUMN_TYPE.STRING : QWP_COLUMN_TYPE.VARCHAR,
+      values: strings,
+    },
+    { name: "v", type: QWP_COLUMN_TYPE.VARCHAR, values: strings },
+    {
+      name: "d",
+      type: QWP_COLUMN_TYPE.DECIMAL64,
+      ...(isVersion3 ? { precision: 10 } : {}),
+      scale: 2,
+      values: [
+        { unscaled: 12345n, scale: 2 },
+        null,
+        { unscaled: -1n, scale: 2 },
+      ],
+    },
+    {
+      name: "e",
+      type: QWP_COLUMN_TYPE.DECIMAL256,
+      ...(isVersion3 ? { precision: 76 } : {}),
+      scale: 0,
+      values: [{ unscaled: 7n, scale: 0 }, null, null],
+    },
+    {
+      name: "a",
+      type: QWP_COLUMN_TYPE.DOUBLE_ARRAY,
+      ...(isVersion3 ? { dimensionality: 2 } : {}),
+      values: [null, null, null],
+    },
+    {
+      name: "w",
+      type: QWP_COLUMN_TYPE.LONG_ARRAY,
+      ...(isVersion3 ? { dimensionality: 0 } : {}),
+      values: [null, null, { dimensions: [1], values: [5n] }],
+    },
+    { name: "i", type: QWP_COLUMN_TYPE.INT, values: [1, 2, 3] },
+  ];
+}
+
+/** The INTERVAL value `intervalAndNullBatch()` sends in `row`. */
+function expectedInterval(row: number, unit: QwpIntervalUnit): QwpResultValue {
+  return isNullIntervalRow(row)
+    ? null
+    : { lo: BigInt(row * 10), hi: BigInt(row * 10 + 9), unit };
+}
+
+function resultBatchMessage(frame: Uint8Array) {
+  const message = decodeQwpEgressMessage(frame);
+  if (message.kind !== "result-batch") throw new Error("unexpected message");
+  return message;
+}
+
+const LONG_MIN = -(2n ** 63n);
+const LONG_MAX = 2n ** 63n - 1n;
+
+/**
+ * The values of the LONG128 column of `long128Batch()`, one per row: NULL in
+ * rows 1 and 4, and -2^63 in one half alone in rows 2 and 5, which makes a
+ * value.
+ */
+const LONG128_VALUES: readonly (QwpLong128Value | null)[] = [
+  { low: 1n, high: 2n },
+  null,
+  { low: LONG_MIN, high: 7n },
+  { low: -1n, high: LONG_MAX },
+  null,
+  { low: 0n, high: LONG_MIN },
+  { low: 0x1122334455667788n, high: -2n },
+];
+
+/**
+ * A first RESULT_BATCH of a version 3 connection, of two columns: LONG `x`
+ * holding the row number, and LONG128 `l` holding `LONG128_VALUES`.
+ */
+function long128Batch(requestId = 0n): Uint8Array {
+  const payload = new QwpByteWriter();
+  payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(requestId);
+  writeQwpVarint(payload, 0); // batch sequence
+  writeQwpVarint(payload, 0); // empty dictionary delta start
+  writeQwpVarint(payload, 0); // empty dictionary delta count
+  writeQwpVarint(payload, 0); // table name
+  writeQwpVarint(payload, LONG128_VALUES.length);
+  writeQwpVarint(payload, 2); // columns
+  writeString(payload, "x");
+  payload.writeUint8(QWP_COLUMN_TYPE.LONG);
+  writeString(payload, "l");
+  payload.writeUint8(QWP_COLUMN_TYPE.LONG128);
+  // x: no NULLs
+  payload.writeUint8(0);
+  for (let row = 0; row < LONG128_VALUES.length; row++) {
+    payload.writeBigInt64(BigInt(row));
+  }
+  // l: the null bitmap of rows 1 and 4, then the low and the high half of
+  // each non-NULL value
+  payload.writeUint8(1).writeUint8(0b10010);
+  for (const value of LONG128_VALUES) {
+    if (value !== null)
+      payload.writeBigInt64(value.low).writeBigInt64(value.high);
+  }
+  return versionedFrame(
+    payload.toUint8Array(),
+    3,
+    QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+    1,
+  );
+}
+
+describe("QWP version 3 result columns", () => {
+  it("decodes INTERVAL and NULL columns into values", () => {
+    const rows = 7;
+    const message = resultBatchMessage(
+      intervalAndNullBatch(rows, QWP_INTERVAL_UNIT.NANOS),
+    );
+    expect(message.version).toBe(3);
+    const batch = new QwpResultBatchDecoder().decode(message);
+
+    expect(batch.columns[0].values).toEqual([0n, 1n, 2n, 3n, 4n, 5n, 6n]);
+    // A NULL column carries no unit, scale or precision.
+    expect(batch.columns[1]).toEqual({
+      name: "n",
+      type: QWP_COLUMN_TYPE.NULL,
+      values: new Array(rows).fill(null),
+    });
+    expect(batch.columns[2]).toEqual({
+      name: "i",
+      type: QWP_COLUMN_TYPE.INTERVAL,
+      intervalUnit: QWP_INTERVAL_UNIT.NANOS,
+      values: Array.from({ length: rows }, (_, row) =>
+        expectedInterval(row, QWP_INTERVAL_UNIT.NANOS),
+      ),
+    });
+    expect([...batch.rows()][2]).toEqual([
+      2n,
+      null,
+      { lo: 20n, hi: 29n, unit: QWP_INTERVAL_UNIT.NANOS },
+    ]);
+  });
+
+  it("reads INTERVAL and NULL columns through views", () => {
+    const rows = 7;
+    const decoder = new QwpResultBatchDecoder();
+    const message = resultBatchMessage(
+      intervalAndNullBatch(rows, QWP_INTERVAL_UNIT.MICROS),
+    );
+    const batch = decoder.decodeView(message);
+
+    const nullColumn = batch.column(1);
+    expect(nullColumn.type).toBe(QWP_COLUMN_TYPE.NULL);
+    expect(nullColumn.nonNullCount).toBe(0);
+    expect(nullColumn.bytesPerValue).toBe(-1);
+    expect(nullColumn.valuesBytes()).toBeUndefined();
+    expect(nullColumn.intervalUnit).toBeUndefined();
+    const nullBitmap = nullColumn.nullBitmapBytes()!;
+    expect(nullBitmap.length).toBe(1);
+    for (let row = 0; row < rows; row++) {
+      expect(nullBitmap[0] & (1 << row)).not.toBe(0);
+    }
+    expect([...nullColumn.nonNullIndexView()!]).toEqual(
+      new Array(rows).fill(-1),
+    );
+
+    const interval = batch.column(2);
+    expect(interval.type).toBe(QWP_COLUMN_TYPE.INTERVAL);
+    expect(interval.intervalUnit).toBe(QWP_INTERVAL_UNIT.MICROS);
+    expect(interval.bytesPerValue).toBe(16);
+    expect(interval.nonNullCount).toBe(5);
+    expect(interval.valuesBytes()!.length).toBe(5 * 16);
+
+    for (let row = 0; row < rows; row++) {
+      expect(nullColumn.isNull(row)).toBe(true);
+      expect(nullColumn.get(row)).toBeNull();
+      expect(nullColumn.nonNullIndex(row)).toBe(-1);
+      expect(interval.get(row)).toEqual(
+        expectedInterval(row, QWP_INTERVAL_UNIT.MICROS),
+      );
+      const isNull = isNullIntervalRow(row);
+      expect(interval.isNull(row)).toBe(isNull);
+      expect(interval.getIntervalLo(row)).toBe(isNull ? 0n : BigInt(row * 10));
+      expect(interval.getIntervalHi(row)).toBe(
+        isNull ? 0n : BigInt(row * 10 + 9),
+      );
+      const rowView = batch.row(row);
+      expect(rowView.isNull(1)).toBe(true);
+      expect(rowView.get(1)).toBeNull();
+      expect(rowView.getLong(0)).toBe(BigInt(row));
+      expect(rowView.getIntervalLo(2)).toBe(interval.getIntervalLo(row));
+      expect(rowView.getIntervalHi(2)).toBe(interval.getIntervalHi(row));
+    }
+
+    // The typed accessors of other types refuse the new columns, and the
+    // other way around.
+    expect(() => interval.getLong(0)).toThrow(TypeError);
+    expect(() => batch.column(0).getIntervalLo(0)).toThrow(TypeError);
+    expect(() => nullColumn.getIntervalHi(0)).toThrow(TypeError);
+
+    // A materialized copy equals what decode() makes of the same frame.
+    expect(batch.materialize().columns).toEqual(
+      new QwpResultBatchDecoder().decode(
+        resultBatchMessage(
+          intervalAndNullBatch(rows, QWP_INTERVAL_UNIT.MICROS),
+        ),
+      ).columns,
+    );
+  });
+
+  it("clears the type details of the batch a reused view held before", () => {
+    // Column 2 is the INTERVAL of one batch and the DECIMAL64 of the other, in
+    // the same slot, so each view starts from what the other one left.
+    const batches = [
+      intervalAndNullBatch(3, QWP_INTERVAL_UNIT.NANOS),
+      typeDetailsBatch(3, VERSION_3_TYPE_DETAILS),
+    ].map(resultBatchMessage);
+    const units = [QWP_INTERVAL_UNIT.NANOS, undefined];
+    const scales = [undefined, 2];
+    const decoder = new QwpResultBatchDecoder();
+    let reused: unknown;
+    for (const index of [0, 1, 0]) {
+      decoder.resetQuerySchema();
+      const batch = decoder.decodeView(batches[index]);
+      const column = batch.column(2);
+      reused ??= column;
+      expect(column).toBe(reused);
+      expect(column.intervalUnit).toBe(units[index]);
+      expect(column.scale).toBe(scales[index]);
+      expect(batch.materialize().columns).toEqual(
+        new QwpResultBatchDecoder().decode(batches[index]).columns,
+      );
+      batch.release();
+    }
+  });
+
+  it("marks every row of a NULL column NULL at any batch size", () => {
+    const decoder = new QwpResultBatchDecoder();
+    // Sizes on both sides of a bitmap byte, of the first scratch allocation
+    // and of a regrown one, then a small batch reusing the large scratch.
+    for (const rows of [0, 1, 7, 8, 9, 127, 128, 129, 5000, 3]) {
+      decoder.resetQuerySchema();
+      const batch = decoder.decodeView(
+        resultBatchMessage(intervalAndNullBatch(rows, QWP_INTERVAL_UNIT.RAW)),
+      );
+      const nullColumn = batch.column(1);
+      expect(nullColumn.rowCount).toBe(rows);
+      expect(nullColumn.nullBitmapBytes()!.length).toBe(Math.ceil(rows / 8));
+      for (let row = 0; row < rows; row++) {
+        expect(nullColumn.isNull(row)).toBe(true);
+        expect(nullColumn.nonNullIndex(row)).toBe(-1);
+        // the column after the NULL one reads from the right bytes
+        expect(batch.column(2).get(row)).toEqual(
+          expectedInterval(row, QWP_INTERVAL_UNIT.RAW),
+        );
+      }
+      batch.release();
+    }
+  });
+
+  it("reads INTERVAL bounds as signed integers, a NULL bound included", () => {
+    // Bounds before 1970 are negative, and -2^63 is a NULL bound.
+    const bounds: [bigint, bigint][] = [
+      [-86_400_000_000n, -1n],
+      [LONG_MIN, 5n],
+      [-5n, LONG_MIN],
+    ];
+    for (const [lo, hi] of bounds) {
+      // One row, whose bounds are the last 16 bytes of the frame.
+      const frame = intervalAndNullBatch(1, QWP_INTERVAL_UNIT.MICROS);
+      const view = new DataView(frame.buffer, frame.byteOffset);
+      view.setBigInt64(frame.length - 16, lo, true);
+      view.setBigInt64(frame.length - 8, hi, true);
+      const message = resultBatchMessage(frame);
+      const value = { lo, hi, unit: QWP_INTERVAL_UNIT.MICROS };
+
+      const batch = new QwpResultBatchDecoder().decode(message);
+      expect(batch.columns[2].values).toEqual([value]);
+      const interval = new QwpResultBatchDecoder()
+        .decodeView(message)
+        .column(2);
+      expect(interval.get(0)).toEqual(value);
+      expect(interval.getIntervalLo(0)).toBe(lo);
+      expect(interval.getIntervalHi(0)).toBe(hi);
+    }
+  });
+
+  it("decodes every INTERVAL unit and rejects one the protocol does not define", () => {
+    for (const unit of Object.values(QWP_INTERVAL_UNIT)) {
+      const message = resultBatchMessage(intervalAndNullBatch(3, unit));
+      expect(
+        new QwpResultBatchDecoder().decode(message).columns[2],
+      ).toMatchObject({
+        intervalUnit: unit,
+      });
+      expect(
+        new QwpResultBatchDecoder().decodeView(message).column(2).intervalUnit,
+      ).toBe(unit);
+    }
+    for (const unit of [3, 255]) {
+      const message = resultBatchMessage(intervalAndNullBatch(3, unit));
+      expect(() => new QwpResultBatchDecoder().decode(message)).toThrow(
+        `interval unit out of range: ${unit}`,
+      );
+      expect(() => new QwpResultBatchDecoder().decodeView(message)).toThrow(
+        `interval unit out of range: ${unit}`,
+      );
+    }
+    // A frame that ends inside the last bound.
+    const truncated = intervalAndNullBatch(3, QWP_INTERVAL_UNIT.MICROS);
+    const message = resultBatchMessage(
+      versionedFrame(
+        truncated.subarray(QWP_HEADER_SIZE, truncated.length - 1),
+        3,
+        QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+        1,
+      ),
+    );
+    expect(() => new QwpResultBatchDecoder().decode(message)).toThrow(
+      /truncated QWP payload while reading interval values/,
+    );
+    expect(() => new QwpResultBatchDecoder().decodeView(message)).toThrow(
+      /truncated QWP payload while reading interval values/,
+    );
+  });
+
+  it("reads egress frames of each version it speaks, and ingress frames of version 1 only", () => {
+    const payload = new QwpByteWriter()
+      .writeUint8(QWP_EGRESS_MESSAGE.CACHE_RESET)
+      .writeUint8(QWP_RESET_MASK_DICTIONARY)
+      .toUint8Array();
+    expect(QWP_EGRESS_MAX_VERSION).toBe(3);
+    for (const version of [1, 3]) {
+      expect(
+        decodeQwpEgressMessage(versionedFrame(payload, version)),
+      ).toMatchObject({ kind: "cache-reset", version });
+    }
+    // Version 2 is the earlier wire format of QuestDB 9.4.0 to 9.4.2.
+    for (const version of [0, 2, 4, 255]) {
+      expect(() =>
+        decodeQwpEgressMessage(versionedFrame(payload, version)),
+      ).toThrow(`unsupported QWP version ${version}`);
+    }
+    expect(decodeQwpFrame(versionedFrame(payload, QWP_VERSION)).version).toBe(
+      1,
+    );
+    for (const version of [2, 3]) {
+      expect(() => decodeQwpFrame(versionedFrame(payload, version))).toThrow(
+        `unsupported QWP version ${version}`,
+      );
+    }
+  });
+
+  it("streams INTERVAL and NULL columns on a version 3 session", async () => {
+    const connection = new FakeConnection();
+    const session = createQwpEgressSession(connection);
+    connection.receive(
+      versionedFrame(serverInfo().subarray(QWP_HEADER_SIZE), 3),
+    );
+    await expect(session.ready).resolves.toMatchObject({ version: 3 });
+
+    const query = await session.query("select x, null n, i from t");
+    connection.receive(
+      intervalAndNullBatch(4, QWP_INTERVAL_UNIT.MICROS, query.requestId),
+    );
+    connection.receive(
+      versionedFrame(
+        // the session named its service account, the user's
+        resultEnd(query.requestId, 4n, 0n, serviceAccountTrailer("")).subarray(
+          QWP_HEADER_SIZE,
+        ),
+        3,
+      ),
+    );
+    const values: (readonly QwpResultValue[])[] = [];
+    for await (const batch of query) values.push(...batch.rows());
+    expect(values).toEqual(
+      Array.from({ length: 4 }, (_, row) => [
+        BigInt(row),
+        null,
+        expectedInterval(row, QWP_INTERVAL_UNIT.MICROS),
+      ]),
+    );
+    await expect(query.completion).resolves.toMatchObject({
+      kind: "result-end",
+      version: 3,
+    });
+    await session.close();
+  });
+
+  it("fails a session whose frame leaves the version it negotiated", async () => {
+    for (const [serverInfoVersion, batchVersion] of [
+      [3, 1],
+      [1, 3],
+    ]) {
+      const connection = new FakeConnection();
+      const session = createQwpEgressSession(connection);
+      connection.receive(
+        versionedFrame(
+          serverInfo().subarray(QWP_HEADER_SIZE),
+          serverInfoVersion,
+        ),
+      );
+      await session.ready;
+      const query = await session.query("select x, null n, i from t");
+      connection.receive(
+        intervalAndNullBatch(
+          4,
+          QWP_INTERVAL_UNIT.MICROS,
+          query.requestId,
+          batchVersion,
+        ),
+      );
+
+      await expect(query.completion).rejects.toThrow(
+        `QWP frame version ${batchVersion} does not match the negotiated version ${serverInfoVersion}`,
+      );
+      await vi.waitFor(() =>
+        expect(connection.closeCalls).toContainEqual({
+          code: 1002,
+          reason: "invalid QWP egress message",
+        }),
+      );
+      await session.close();
+    }
+  });
+
+  it("fails a session whose frame carries version 2 as unsupported, not as a mismatch", async () => {
+    // Version 2 is no version the client speaks, whatever the connection
+    // negotiated: it is the earlier wire format of QuestDB 9.4.0 to 9.4.2.
+    for (const serverInfoVersion of [1, 3]) {
+      const connection = new FakeConnection();
+      const session = createQwpEgressSession(connection);
+      connection.receive(
+        versionedFrame(
+          serverInfo().subarray(QWP_HEADER_SIZE),
+          serverInfoVersion,
+        ),
+      );
+      await session.ready;
+      const query = await session.query("select x, null n, i from t");
+      connection.receive(
+        intervalAndNullBatch(4, QWP_INTERVAL_UNIT.MICROS, query.requestId, 2),
+      );
+
+      await expect(query.completion).rejects.toThrow(
+        "unsupported QWP version 2",
+      );
+      await vi.waitFor(() =>
+        expect(connection.closeCalls).toContainEqual({
+          code: 1002,
+          reason: "invalid QWP egress message",
+        }),
+      );
+      await session.close();
+    }
+  });
+
+  it("fails a session whose SERVER_INFO carries version 2", async () => {
+    const connection = new FakeConnection();
+    const session = createQwpEgressSession(connection);
+    connection.receive(
+      versionedFrame(serverInfo().subarray(QWP_HEADER_SIZE), 2),
+    );
+
+    await expect(session.ready).rejects.toThrow("unsupported QWP version 2");
+    await vi.waitFor(() =>
+      expect(connection.closeCalls).toContainEqual({
+        code: 1002,
+        reason: "invalid QWP egress message",
+      }),
+    );
+    await session.close();
+  });
+
+  it("decodes STRING columns and the type details of a version 3 schema", () => {
+    // Each column's data follows its descriptor's last byte, so a column
+    // decodes right only if every descriptor before it took exactly its bytes.
+    const decoder = new QwpResultBatchDecoder();
+    const batch = decoder.decode(
+      resultBatchMessage(typeDetailsBatch(3, VERSION_3_TYPE_DETAILS)),
+    );
+    expect(batch.columns).toEqual(expectedTypeDetailsColumns(3));
+    expect([...batch.rows()][2]).toEqual([
+      "héllo",
+      "héllo",
+      { unscaled: -1n, scale: 2 },
+      null,
+      null,
+      { dimensions: [1], values: [5n] },
+      3,
+    ]);
+
+    // A continuation batch carries no schema and keeps the details.
+    const next = decoder.decode(
+      resultBatchMessage(typeDetailsBatch(3, VERSION_3_TYPE_DETAILS, 1)),
+    );
+    expect(next.columns).toEqual(expectedTypeDetailsColumns(3));
+  });
+
+  it("reads STRING columns and the type details of a version 3 schema through views", () => {
+    const decoder = new QwpResultBatchDecoder();
+    const batch = decoder.decodeView(
+      resultBatchMessage(typeDetailsBatch(3, VERSION_3_TYPE_DETAILS)),
+    );
+    const string = batch.column(0);
+    expect(string.type).toBe(QWP_COLUMN_TYPE.STRING);
+    expect(string.bytesPerValue).toBe(-1);
+    expect(string.precision).toBeUndefined();
+    expect(string.dimensionality).toBeUndefined();
+    const values = ["", null, "héllo"];
+    for (let row = 0; row < values.length; row++) {
+      expect(string.getString(row)).toBe(values[row]);
+      expect(string.get(row)).toBe(values[row]);
+      expect(batch.row(row).getString(0)).toBe(values[row]);
+      const bytes = string.getUtf8View(row);
+      expect(bytes === null ? null : new TextDecoder().decode(bytes)).toBe(
+        values[row],
+      );
+      expect(batch.row(row).getUtf8View(0)).toEqual(bytes);
+    }
+    expect(new TextDecoder().decode(string.stringBytes())).toBe("héllo");
+    // STRING takes the string accessors only
+    expect(() => string.getBinaryView(0)).toThrow(TypeError);
+    expect(() => string.getSymbol(0)).toThrow(TypeError);
+
+    expect(batch.column(2).precision).toBe(10);
+    expect(batch.column(2).scale).toBe(2);
+    expect(batch.column(3).precision).toBe(76);
+    expect(batch.column(4).dimensionality).toBe(2);
+    expect(batch.column(5).dimensionality).toBe(0);
+    expect(batch.column(5).getArrayDimensionCount(2)).toBe(1);
+    expect(batch.column(6).getInt(2)).toBe(3);
+
+    // A materialized copy equals what decode() makes of the same frame.
+    expect(batch.materialize().columns).toEqual(expectedTypeDetailsColumns(3));
+  });
+
+  it("reads no type details from a version 1 schema", () => {
+    const message = resultBatchMessage(typeDetailsBatch(1, {}));
+    expect(message.version).toBe(1);
+    expect(new QwpResultBatchDecoder().decode(message).columns).toEqual(
+      expectedTypeDetailsColumns(1),
+    );
+    const view = new QwpResultBatchDecoder().decodeView(message);
+    expect(view.column(2).precision).toBeUndefined();
+    expect(view.column(4).dimensionality).toBeUndefined();
+    expect(view.materialize().columns).toEqual(expectedTypeDetailsColumns(1));
+  });
+
+  it("rejects type details the server would never send", () => {
+    const rejects = (details: TypeDetails, error: string | RegExp) => {
+      const message = resultBatchMessage(typeDetailsBatch(3, details));
+      expect(() => new QwpResultBatchDecoder().decode(message)).toThrow(error);
+      expect(() => new QwpResultBatchDecoder().decodeView(message)).toThrow(
+        error,
+      );
+    };
+    // each DECIMAL width holds at most as many digits as its scale may have
+    for (const precision of [0, 19, 255]) {
+      rejects(
+        { ...VERSION_3_TYPE_DETAILS, d: precision },
+        `decimal precision out of range: ${precision} (1 to 18)`,
+      );
+    }
+    for (const precision of [0, 77]) {
+      rejects(
+        { ...VERSION_3_TYPE_DETAILS, e: precision },
+        `decimal precision out of range: ${precision} (1 to 76)`,
+      );
+    }
+    for (const dimensionality of [33, 255]) {
+      rejects(
+        { ...VERSION_3_TYPE_DETAILS, a: dimensionality },
+        `array dimensionality out of range: ${dimensionality} (0 to 32)`,
+      );
+    }
+    // the bounds themselves decode
+    const bounds = new QwpResultBatchDecoder().decode(
+      resultBatchMessage(typeDetailsBatch(3, { d: 18, e: 1, a: 32, w: 1 })),
+    );
+    expect(
+      bounds.columns.map(({ precision, dimensionality }) => ({
+        precision,
+        dimensionality,
+      })),
+    ).toEqual([
+      { precision: undefined, dimensionality: undefined },
+      { precision: undefined, dimensionality: undefined },
+      { precision: 18, dimensionality: undefined },
+      { precision: 1, dimensionality: undefined },
+      { precision: undefined, dimensionality: 32 },
+      { precision: undefined, dimensionality: 1 },
+      { precision: undefined, dimensionality: undefined },
+    ]);
+
+    // A frame that ends where the precision of its only column should be.
+    const payload = new QwpByteWriter();
+    payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(0n);
+    writeQwpVarint(payload, 0); // batch sequence
+    writeQwpVarint(payload, 0); // empty dictionary delta start
+    writeQwpVarint(payload, 0); // empty dictionary delta count
+    writeQwpVarint(payload, 0); // table name
+    writeQwpVarint(payload, 0); // rows
+    writeQwpVarint(payload, 1); // columns
+    writeString(payload, "d");
+    payload.writeUint8(QWP_COLUMN_TYPE.DECIMAL128);
+    const truncated = resultBatchMessage(
+      versionedFrame(
+        payload.toUint8Array(),
+        3,
+        QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+        1,
+      ),
+    );
+    expect(() => new QwpResultBatchDecoder().decode(truncated)).toThrow(
+      /truncated QWP payload while reading decimal precision/,
+    );
+  });
+
+  it("decodes LONG128 columns into values", () => {
+    const message = resultBatchMessage(long128Batch());
+    expect(message.version).toBe(3);
+    const batch = new QwpResultBatchDecoder().decode(message);
+
+    expect(batch.columns[1]).toEqual({
+      name: "l",
+      type: QWP_COLUMN_TYPE.LONG128,
+      values: LONG128_VALUES,
+    });
+    expect([...batch.rows()][2]).toEqual([2n, { low: LONG_MIN, high: 7n }]);
+  });
+
+  it("reads LONG128 columns through views", () => {
+    const batch = new QwpResultBatchDecoder().decodeView(
+      resultBatchMessage(long128Batch()),
+    );
+    const long128 = batch.column(1);
+    expect(long128.type).toBe(QWP_COLUMN_TYPE.LONG128);
+    expect(long128.bytesPerValue).toBe(16);
+    expect(long128.nonNullCount).toBe(5);
+    expect(long128.valuesBytes()!.length).toBe(5 * 16);
+
+    for (let row = 0; row < LONG128_VALUES.length; row++) {
+      const value = LONG128_VALUES[row];
+      expect(long128.get(row)).toEqual(value);
+      expect(long128.isNull(row)).toBe(value === null);
+      expect(long128.getLong128Low(row)).toBe(value?.low ?? 0n);
+      expect(long128.getLong128High(row)).toBe(value?.high ?? 0n);
+      const rowView = batch.row(row);
+      expect(rowView.getLong(0)).toBe(BigInt(row));
+      expect(rowView.getLong128Low(1)).toBe(long128.getLong128Low(row));
+      expect(rowView.getLong128High(1)).toBe(long128.getLong128High(row));
+    }
+
+    // The typed accessors of other types refuse a LONG128 column, and the
+    // other way around.
+    expect(() => long128.getUuidLow(0)).toThrow(TypeError);
+    expect(() => batch.column(0).getLong128High(0)).toThrow(TypeError);
+
+    // A materialized copy equals what decode() makes of the same frame.
+    expect(batch.materialize().columns).toEqual(
+      new QwpResultBatchDecoder().decode(resultBatchMessage(long128Batch()))
+        .columns,
+    );
+  });
+
+  it("rejects a LONG128 column that ends early, and the type code after it", () => {
+    // A frame that ends inside the last value.
+    const frame = long128Batch();
+    const truncated = resultBatchMessage(
+      versionedFrame(
+        frame.subarray(QWP_HEADER_SIZE, frame.length - 1),
+        3,
+        QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+        1,
+      ),
+    );
+    expect(() => new QwpResultBatchDecoder().decode(truncated)).toThrow(
+      /truncated QWP payload while reading LONG128 high half/,
+    );
+    expect(() => new QwpResultBatchDecoder().decodeView(truncated)).toThrow(
+      /truncated QWP payload while reading LONG128 values/,
+    );
+
+    // 0x1d follows LONG128, and no type has it yet.
+    const payload = new QwpByteWriter();
+    payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(0n);
+    writeQwpVarint(payload, 0); // batch sequence
+    writeQwpVarint(payload, 0); // empty dictionary delta start
+    writeQwpVarint(payload, 0); // empty dictionary delta count
+    writeQwpVarint(payload, 0); // table name
+    writeQwpVarint(payload, 0); // rows
+    writeQwpVarint(payload, 1); // columns
+    writeString(payload, "u");
+    payload.writeUint8(QWP_COLUMN_TYPE.LONG128 + 1);
+    const unknown = resultBatchMessage(
+      versionedFrame(
+        payload.toUint8Array(),
+        3,
+        QWP_FLAG_DELTA_SYMBOL_DICTIONARY,
+        1,
+      ),
+    );
+    expect(() => new QwpResultBatchDecoder().decode(unknown)).toThrow(
+      "unsupported QWP result column type: 0x1d",
+    );
+    expect(() => new QwpResultBatchDecoder().decodeView(unknown)).toThrow(
+      "unsupported QWP result column type: 0x1d",
+    );
+  });
 });

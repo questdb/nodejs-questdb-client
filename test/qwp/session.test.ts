@@ -39,12 +39,14 @@ import {
   QwpByteReader,
   QwpByteWriter,
   type QwpConnectionCloseInfo,
+  QwpEgressServiceAccountUnsupportedError,
   type QwpReconnectEvent,
   decodeQwpFrame,
   decodeQwpIngressSymbolDictionaryDelta,
   encodeQwpDurableAckPollFrame,
   encodeQwpFrame,
   encodeQwpIngressFrame,
+  encodeQwpQueryRequest,
   QWP_DURABLE_ACK_WEBSOCKET_PROTOCOL,
   QwpIngressNackError,
   QwpProtocolError,
@@ -56,6 +58,7 @@ import {
   QwpUpgradeError,
   QwpSymbolDictionary,
   readQwpVarintNumber,
+  writeQwpVarint,
 } from "../../packages/client-core/src/qwp";
 // Internal: neither package root exports these.
 import type { QwpBinaryConnection } from "../../packages/client-core/src/_qwp/_internal/binary-connection";
@@ -359,23 +362,31 @@ function symbolTable(name: string, values: readonly string[]): QwpTableBuffer {
   return table;
 }
 
-function serverInfoFrame(compression?: {
-  codec: number;
-  level: number;
-}): Uint8Array {
+function serverInfoFrame(
+  compression?: {
+    codec: number;
+    level: number;
+  },
+  version = 1,
+  capabilities = 0,
+): Uint8Array {
   const writer = new QwpByteWriter();
   writer
     .writeUint8(QWP_EGRESS_MESSAGE.SERVER_INFO)
     .writeUint8(0)
     .writeBigUint64(1n)
-    .writeUint32(compression ? QWP_EGRESS_CAPABILITY.COMPRESSION : 0)
+    .writeUint32(
+      (compression ? QWP_EGRESS_CAPABILITY.COMPRESSION : 0) | capabilities,
+    )
     .writeBigInt64(123n)
     .writeUint16(0)
     .writeUint16(0);
   if (compression) {
     writer.writeUint8(compression.codec).writeUint8(compression.level);
   }
-  return encodeQwpFrame(writer.toUint8Array());
+  const frame = encodeQwpFrame(writer.toUint8Array());
+  frame[4] = version; // the version the connection negotiated
+  return frame;
 }
 
 function ingressServerInfo(
@@ -802,7 +813,7 @@ describe("QWP WebSocket adapters", () => {
     const socket = new FakeWebSocket();
     const events: string[] = [];
     const connecting = connectQwpBrowserWebSocket({
-      url: "wss://questdb.example/proxy/write/v4?tenant=blue&query=stale&session=false&qwp_browser_handshake=v1&qwp_accept_encoding=zstd&qwp_max_batch_rows=10&qwp_owned_by=team",
+      url: "wss://questdb.example/proxy/write/v4?tenant=blue&query=stale&session=false&qwp_browser_handshake=v1&qwp_accept_encoding=zstd&qwp_max_batch_rows=10&qwp_max_version=3&qwp_owned_by=team",
       sessionBootstrap: {
         authentication: { type: "bearer", token: "rest-token" },
         fetch: async (input) => {
@@ -827,6 +838,7 @@ describe("QWP WebSocket adapters", () => {
     expect(bootstrapUrl.searchParams.has("qwp_browser_handshake")).toBe(false);
     expect(bootstrapUrl.searchParams.has("qwp_accept_encoding")).toBe(false);
     expect(bootstrapUrl.searchParams.has("qwp_max_batch_rows")).toBe(false);
+    expect(bootstrapUrl.searchParams.has("qwp_max_version")).toBe(false);
     expect(bootstrapUrl.searchParams.has("qwp_owned_by")).toBe(false);
     expect(events[1]).toBe("websocket");
     await connection.close();
@@ -865,6 +877,79 @@ describe("QWP WebSocket adapters", () => {
       else delete (globalThis as { location?: unknown }).location;
     }
   });
+
+  it.each([
+    ["a page with a <base> element", "https://questdb.example/app/reports/"],
+    ["a srcdoc frame", "about:srcdoc"],
+  ])(
+    "resolves relative URLs in %s as the browser does",
+    async (_kind, pageUrl) => {
+      // new WebSocket() and fetch() resolve a URL against the document's base
+      // URL. The page's own URL is another one here, or resolves nothing.
+      vi.stubGlobal("location", { href: pageUrl });
+      vi.stubGlobal("document", { baseURI: "https://questdb.example/app/" });
+      try {
+        const withoutQuery = (url: string | URL) => {
+          const { origin, pathname } = new URL(url);
+          return origin + pathname;
+        };
+        for (const [connect, url] of [
+          [connectQwpBrowserEgress, "read/v1"],
+          [connectQwpBrowserIngress, "write/v4"],
+        ] as const) {
+          const requested: string[] = [];
+          await expect(
+            connect({
+              url,
+              reconnect: false,
+              sessionBootstrap: {
+                authentication: { type: "bearer", token: "rest-token" },
+                fetch: async (input) => {
+                  requested.push(withoutQuery(input));
+                  return new Response("{}", { status: 200 });
+                },
+              },
+              webSocketFactory: (endpoint) => {
+                requested.push(withoutQuery(endpoint));
+                throw new Error("the test needs no connection");
+              },
+            }),
+          ).rejects.toThrow("the test needs no connection");
+          expect(requested).toEqual([
+            "https://questdb.example/app/exec",
+            `https://questdb.example/app/${url}`,
+          ]);
+        }
+
+        let bootstrapUrl: string | undefined;
+        await bootstrapQwpBrowserSession({
+          url: "proxy/exec",
+          authentication: { type: "bearer", token: "rest-token" },
+          fetch: async (input) => {
+            bootstrapUrl = withoutQuery(input);
+            return new Response("{}", { status: 200 });
+          },
+        });
+        expect(bootstrapUrl).toBe("https://questdb.example/app/proxy/exec");
+
+        // The base decides the scheme too, which failover must not change.
+        expect(() =>
+          createQwpBrowserConnectionFactory({
+            url: "write/v4",
+            failoverUrls: ["ws://backup.example/write/v4"],
+          }),
+        ).toThrow(/uses 'ws' but the preferred endpoint uses 'wss'/);
+        // A cluster URL must be absolute, and the error names what it became.
+        await expect(
+          connectQwpBrowserClient({ cluster: { url: "write/v4" } }),
+        ).rejects.toThrow(
+          "QWP browser cluster URL must use WS or WSS: https://questdb.example/app/write/v4",
+        );
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   it("includes a stalled browser bootstrap in the connection deadline", async () => {
     vi.useFakeTimers();
@@ -1962,6 +2047,206 @@ describe("QWP WebSocket adapters", () => {
     await session.close();
   });
 
+  it.each([
+    { maxVersion: undefined, header: "3", serverVersion: 3 },
+    { maxVersion: 3, header: "3", serverVersion: 1 },
+    { maxVersion: 1, header: "1", serverVersion: 1 },
+  ])(
+    "asks a Node query connection for QWP version $header and runs at $serverVersion",
+    async ({ maxVersion, header, serverVersion }) => {
+      const socket = new FakeWebSocket();
+      let capturedHeaders: Record<string, string> | undefined;
+      const connecting = connectQwpNodeEgress({
+        url: "ws://localhost:9000/read/v1",
+        ...(maxVersion === undefined ? {} : { maxVersion }),
+        webSocketFactory: (_url, options) => {
+          capturedHeaders = options.headers;
+          options.onUpgrade({ "x-qwp-version": String(serverVersion) });
+          return asQwpSocket(socket);
+        },
+      });
+      socket.open();
+      socket.message(serverInfoFrame(undefined, serverVersion));
+
+      const session = await connecting;
+      expect(capturedHeaders?.["X-QWP-Max-Version"]).toBe(header);
+      expect(session.handshake.qwpVersion).toBe(serverVersion);
+      await session.close();
+    },
+  );
+
+  it.each([
+    { maxVersion: undefined, clientMaxVersion: 3, serverVersion: 4 },
+    // a version the client speaks, but not one this connection asked for
+    { maxVersion: 1, clientMaxVersion: 1, serverVersion: 3 },
+  ])(
+    "rejects a Node query server that answers version $serverVersion to a request for $clientMaxVersion",
+    async ({ maxVersion, clientMaxVersion, serverVersion }) => {
+      const socket = new FakeWebSocket();
+      const connecting = connectQwpNodeEgress({
+        url: "ws://localhost:9000/read/v1",
+        reconnect: false,
+        ...(maxVersion === undefined ? {} : { maxVersion }),
+        webSocketFactory: (_url, options) => {
+          options.onUpgrade({ "x-qwp-version": String(serverVersion) });
+          return asQwpSocket(socket);
+        },
+      });
+      socket.open();
+
+      await expect(connecting).rejects.toMatchObject({
+        name: "QwpVersionMismatchError",
+        serverVersion,
+        clientMaxVersion,
+        message: `QWP server advertised unsupported version ${serverVersion} [client max=${clientMaxVersion}]`,
+      } satisfies Partial<QwpVersionMismatchError>);
+    },
+  );
+
+  it("refuses a Node query server that negotiates version 2 at the upgrade", async () => {
+    // QuestDB 9.4.0 to 9.4.2 answer a request for version 3 with version 2,
+    // and send their earlier wire format from SERVER_INFO on. None is sent
+    // here: the upgrade alone fails the connection, at once.
+    const socket = new FakeWebSocket();
+    const connecting = connectQwpNodeEgress({
+      url: "ws://localhost:9000/read/v1",
+      reconnect: false,
+      webSocketFactory: (_url, options) => {
+        options.onUpgrade({ "x-qwp-version": "2" });
+        return asQwpSocket(socket);
+      },
+    });
+    socket.open();
+
+    await expect(connecting).rejects.toMatchObject({
+      name: "QwpVersionMismatchError",
+      serverVersion: 2,
+      clientMaxVersion: 3,
+      kind: QWP_UPGRADE_ERROR_KIND.VERSION_MISMATCH,
+      // another node of a cluster in a rolling upgrade may be past it
+      retryable: true,
+      tryNextEndpoint: true,
+      message:
+        "QWP server advertised unsupported version 2 [client max=3]; QuestDB 9.4.0 to 9.4.2 and QuestDB Enterprise 3.3.0 to 3.3.1 speak this earlier version of the query protocol, upgrade the server",
+    } satisfies Partial<QwpVersionMismatchError>);
+    expect(socket.closeCalls).toHaveLength(1);
+  });
+
+  it("rejects a Node maxVersion its side of the protocol does not speak", async () => {
+    let factoryCalls = 0;
+    const webSocketFactory = () => {
+      factoryCalls++;
+      return asQwpSocket(new FakeWebSocket());
+    };
+    // Queries speak versions 1 and 3. A request for version 2 would get the
+    // earlier wire format of QuestDB 9.4.0 to 9.4.2.
+    for (const maxVersion of [0, 2, 4, 1.5]) {
+      await expect(
+        connectQwpNodeEgress({
+          url: "ws://localhost:9000/read/v1",
+          maxVersion,
+          reconnect: false,
+          webSocketFactory,
+        }),
+      ).rejects.toThrow(/^maxVersion must be 1 or 3$/);
+    }
+    // ingress speaks version 1 alone
+    for (const maxVersion of [2, 3]) {
+      await expect(
+        connectQwpNodeWebSocket({
+          url: "ws://localhost:9000/write/v4",
+          maxVersion,
+          webSocketFactory,
+        }),
+      ).rejects.toThrow(/^maxVersion must be 1$/);
+    }
+    expect(factoryCalls).toBe(0);
+  });
+
+  it.each([3, 1])(
+    "asks a browser query connection for QWP version 3 and runs at the %s SERVER_INFO carries",
+    async (serverVersion) => {
+      const socket = new FakeWebSocket();
+      let capturedUrl: string | URL | undefined;
+      const connecting = connectQwpBrowserEgress({
+        url: "ws://localhost:9000/read/v1",
+        webSocketFactory: (url) => {
+          capturedUrl = url;
+          return asQwpSocket(socket);
+        },
+      });
+      socket.open();
+      socket.message(serverInfoFrame(undefined, serverVersion));
+
+      const session = await connecting;
+      expect(new URL(capturedUrl!).searchParams.get("qwp_max_version")).toBe(
+        "3",
+      );
+      expect(session.handshake.qwpVersion).toBe(serverVersion);
+      await session.close();
+    },
+  );
+
+  it("refuses a browser query connection whose SERVER_INFO carries version 2", async () => {
+    // A browser cannot read X-QWP-Version, so it learns the version from the
+    // SERVER_INFO frame, and refuses version 2 there.
+    const socket = new FakeWebSocket();
+    const connecting = connectQwpBrowserEgress({
+      url: "ws://localhost:9000/read/v1",
+      reconnect: false,
+      webSocketFactory: () => asQwpSocket(socket),
+    });
+    socket.open();
+    socket.message(serverInfoFrame(undefined, 2));
+
+    await expect(connecting).rejects.toThrow("unsupported QWP version 2");
+    expect(socket.closeCalls).toHaveLength(1);
+  });
+
+  it("runs a browser query as its sessionBootstrap account on a server that cannot name it", async () => {
+    // The bootstrap's qdbServiceAccount cookie opens every connection as the
+    // account, so a version 1 server runs a query as it without the name.
+    const socket = new FakeWebSocket();
+    const session = await connectQwpBrowserEgress({
+      url: "ws://localhost:9000/read/v1",
+      reconnect: false,
+      sessionBootstrap: {
+        authentication: { type: "bearer", token: "access-token" },
+        serviceAccount: "svc",
+        fetch: async () => new Response("{}", { status: 200 }),
+      },
+      webSocketFactory: () => {
+        queueMicrotask(() => {
+          socket.open();
+          socket.message(
+            serverInfoFrame(undefined, 1, QWP_EGRESS_CAPABILITY.QUERY_FLAGS),
+          );
+        });
+        return asQwpSocket(socket);
+      },
+    });
+    session.setServiceAccount("svc");
+
+    const query = await session.query("select 1");
+    expect(socket.sent).toEqual([
+      encodeQwpQueryRequest({ requestId: query.requestId, sql: "select 1" }),
+    ]);
+    const done = new QwpByteWriter()
+      .writeUint8(QWP_EGRESS_MESSAGE.EXEC_DONE)
+      .writeBigUint64(query.requestId)
+      .writeUint8(0);
+    writeQwpVarint(done, 0);
+    socket.message(encodeQwpFrame(done.toUint8Array()));
+    await query.completion;
+
+    // Any other account still needs a server that can name it.
+    await expect(
+      session.query("select 2", { serviceAccount: "analytics" }),
+    ).rejects.toBeInstanceOf(QwpEgressServiceAccountUnsupportedError);
+    expect(socket.sent).toHaveLength(1);
+    await session.close();
+  });
+
   it("never requests durable ACK on a Node egress upgrade", async () => {
     // requestDurableAck is an ingress option, but a JavaScript caller can
     // still set it on egress, or spread one shared object into both sides.
@@ -2081,6 +2366,8 @@ describe("QWP WebSocket adapters", () => {
       name: "QwpVersionMismatchError",
       serverVersion: 2,
       clientMaxVersion: 1,
+      // a server above the version asked for, no release that speaks it
+      message: "QWP server advertised unsupported version 2 [client max=1]",
       kind: QWP_UPGRADE_ERROR_KIND.VERSION_MISMATCH,
       retryable: true,
       tryNextEndpoint: true,
