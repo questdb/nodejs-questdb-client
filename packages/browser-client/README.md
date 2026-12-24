@@ -290,12 +290,14 @@ credential.
 
 - Use `wss:`. The credential travels in the upgrade request's
   `Sec-WebSocket-Protocol` header, base64url-encoded but not encrypted.
-- QuestDB accepts the credential only from a listed origin; a page served from
-  QuestDB's own origin must be listed too, or keep using session cookies. It
-  creates no session and ignores cookies on these upgrades, so the connection
-  opens as the credential's own principal: `sessionBootstrap.serviceAccount` has
-  no counterpart here, and a sender writes as that principal. Queries can still
-  run as a service account; see the
+- QuestDB accepts the credential from a listed origin and, if the server speaks
+  QWP version 3 on queries, from a page on the server's own origin, which then
+  needs no listing. An older server accepts it only from a listed origin: a page
+  on the server's own origin must be listed too, or keep using session cookies.
+- QuestDB creates no session and ignores cookies on these upgrades, so the
+  connection opens as the credential's own principal:
+  `sessionBootstrap.serviceAccount` has no counterpart here, and a sender writes
+  as that principal. Queries can still run as a service account; see the
   [QWP guide](https://github.com/questdb/nodejs-questdb-client/blob/main/QWP.md#service-accounts).
 - QuestDB never selects the credential as the connection's subprotocol. The
   client treats a server that does as defective and closes the connection

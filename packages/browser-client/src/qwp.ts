@@ -618,11 +618,13 @@ export interface QwpBrowserWebSocketOptions extends QwpWebSocketConnectOptions {
    * access token. Under a client's `cluster` it authenticates both sides, and
    * a provider is called before every connection attempt of either side.
    *
-   * QuestDB accepts the credential only from a listed origin: a page served
-   * from QuestDB's own origin must be listed too, or keep using
-   * `sessionBootstrap`. It creates no session for the credential and ignores
-   * cookies on the upgrade. Use `wss:`: the credential travels in the opening
-   * HTTP request. Cannot be combined with `sessionBootstrap`.
+   * QuestDB accepts the credential from a listed origin and, if the server
+   * speaks QWP version 3 on queries, from a page on the server's own origin,
+   * which then needs no listing. An older server accepts it only from a listed
+   * origin: a page on the server's own origin must be listed too, or keep using
+   * `sessionBootstrap`. QuestDB creates no session for the credential and
+   * ignores cookies on the upgrade. Use `wss:`: the credential travels in the
+   * opening HTTP request. Cannot be combined with `sessionBootstrap`.
    */
   auth?: QwpBrowserSessionAuthentication | QwpBrowserAuthProvider;
   /**

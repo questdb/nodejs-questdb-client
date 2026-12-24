@@ -1114,8 +1114,10 @@ bearer token with a space or a non-ASCII character, fails without a retry.
 `auth-failed`, because no server refused a credential.
 
 `auth` cannot be combined with `sessionBootstrap`. The credential is
-base64url-encoded, not encrypted, so use `wss:`. QuestDB accepts it only from a
-listed origin; a page served from QuestDB's own origin must be listed too, or
+base64url-encoded, not encrypted, so use `wss:`. QuestDB accepts it from a listed
+origin and, if the server speaks QWP version 3 on queries, from a page on the
+server's own origin, which then needs no listing. An older server accepts it only
+from a listed origin: a page on the server's own origin must be listed too, or
 keep using session bootstrap. QuestDB creates no session for the credential and
 ignores cookies on the upgrade, so the connection opens as the credential's own
 principal: `sessionBootstrap.serviceAccount` has no counterpart here, and a sender
