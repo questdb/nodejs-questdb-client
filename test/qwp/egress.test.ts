@@ -875,14 +875,16 @@ function scalarResultBatch(): Uint8Array {
 
 function queryError(
   requestId: bigint,
-  message: string,
+  /** Its text, or the bytes of one that is not valid UTF-8. */
+  message: string | Uint8Array,
   status: number = QWP_STATUS.PARSE_ERROR,
   /** The position trailer of QWP_QUERY_FLAG_ERROR_POSITION, when sent. */
   position?: number,
   /** The trailer of QWP_QUERY_FLAG_SERVICE_ACCOUNT, when sent. */
   serviceAccount?: string,
 ): Uint8Array {
-  const bytes = new TextEncoder().encode(message);
+  const bytes =
+    typeof message === "string" ? new TextEncoder().encode(message) : message;
   const payload = new QwpByteWriter();
   payload
     .writeUint8(QWP_EGRESS_MESSAGE.QUERY_ERROR)
@@ -1814,9 +1816,66 @@ describe("QWP result batch decoder", () => {
     }
   });
 
+  it("decodes SYMBOL values cut inside a surrogate pair with U+FFFD", () => {
+    // A SYMBOL is UTF-16 on the server, where `left()` can cut one inside an
+    // emoji. QuestDB sends the half that is left as three bytes that are not
+    // UTF-8, and one stored value like it failed every query that returned it.
+    const entries = [
+      Uint8Array.of(0x6f, 0x6b, 0x20, 0xed, 0xa0, 0xbd), // "ok \uD83D"
+      Uint8Array.of(0xef, 0xbb, 0xbf, 0x61), // "\uFEFFa", which stays whole
+    ];
+    const expected = ["ok \uFFFD\uFFFD\uFFFD", "\uFEFFa"];
+    // The connection's dictionary, and the column's own of a frame without it.
+    for (const isDelta of [true, false]) {
+      const payload = new QwpByteWriter();
+      const writeDictionary = () => {
+        writeQwpVarint(payload, entries.length);
+        for (const entry of entries) {
+          writeQwpVarint(payload, entry.length);
+          payload.writeBytes(entry);
+        }
+      };
+      payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(0n);
+      writeQwpVarint(payload, 0); // batch sequence
+      if (isDelta) {
+        writeQwpVarint(payload, 0); // dictionary delta start
+        writeDictionary();
+      }
+      writeQwpVarint(payload, 0); // table name
+      writeQwpVarint(payload, entries.length); // rows
+      writeQwpVarint(payload, 1); // columns
+      writeString(payload, "s");
+      payload.writeUint8(QWP_COLUMN_TYPE.SYMBOL);
+      payload.writeUint8(0); // no NULLs
+      if (!isDelta) writeDictionary();
+      entries.forEach((_, id) => writeQwpVarint(payload, id));
+      const message = decodeQwpEgressMessage(
+        encodeQwpFrame(
+          payload.toUint8Array(),
+          isDelta ? QWP_FLAG_DELTA_SYMBOL_DICTIONARY : 0,
+          1,
+        ),
+      );
+      if (message.kind !== "result-batch")
+        throw new Error("unexpected message");
+
+      const batch = new QwpResultBatchDecoder().decode(message);
+      expect(batch.columns[0].values).toEqual(expected);
+
+      const view = new QwpResultBatchDecoder().decodeView(message);
+      const column = view.column(0);
+      const rows = [0, 1];
+      expect(rows.map((row) => column.getSymbol(row))).toEqual(expected);
+      expect(rows.map((row) => column.getString(row))).toEqual(expected);
+      expect(rows.map((row) => column.get(row))).toEqual(expected);
+      expect(view.materialize().columns[0].values).toEqual(expected);
+      view.release();
+    }
+  });
+
   it("rejects a column name that is not valid UTF-8", () => {
-    // The server encodes names, symbols and messages itself, so a malformed
-    // one is a corrupt frame, unlike a VARCHAR value.
+    // The server sends names as valid UTF-8, so a malformed one is a corrupt
+    // frame, unlike a value or an error message.
     const payload = new QwpByteWriter();
     payload.writeUint8(QWP_EGRESS_MESSAGE.RESULT_BATCH).writeBigUint64(0n);
     writeQwpVarint(payload, 0); // batch sequence
@@ -2895,6 +2954,40 @@ describe("QwpEgressSession", () => {
       kind: "result-end",
     });
 
+    const next = await session.query("select 1");
+    connection.receive(resultEnd(next.requestId, 0n, 0n));
+    await expect(next.completion).resolves.toMatchObject({
+      kind: "result-end",
+    });
+    expect(connection.closeCalls).toEqual([]);
+    await session.close();
+  });
+
+  it("reports an error that quotes a string cut inside a surrogate pair", async () => {
+    // As `insert into prices select left(label, 4) from items` fails when the
+    // text is no number: the message quotes "ok " and half of an emoji, which
+    // QuestDB sends as three bytes that are not UTF-8.
+    const connection = new FakeConnection();
+    const session = createQwpEgressSession(connection);
+    connection.receive(serverInfo());
+    await session.ready;
+
+    const query = await session.query(
+      "insert into prices select left(label, 4) from items",
+    );
+    connection.receive(
+      queryError(
+        query.requestId,
+        Uint8Array.of(0x60, 0x6f, 0x6b, 0x20, 0xed, 0xa0, 0xbd, 0x60),
+      ),
+    );
+    await expect(query.completion).rejects.toMatchObject({
+      name: "QwpEgressQueryError",
+      status: QWP_STATUS.PARSE_ERROR,
+      message: "`ok \uFFFD\uFFFD\uFFFD`",
+    });
+
+    // It ended the query, not the connection.
     const next = await session.query("select 1");
     connection.receive(resultEnd(next.requestId, 0n, 0n));
     await expect(next.completion).resolves.toMatchObject({

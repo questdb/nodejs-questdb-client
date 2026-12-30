@@ -10539,6 +10539,65 @@ describe("QWP egress reconnect and replay", () => {
     await session.close();
   });
 
+  it("does not send a statement again because its error is not valid UTF-8", async () => {
+    // An error message can quote a string that SQL cut inside a surrogate pair,
+    // which QuestDB sends as three bytes that are not UTF-8. The transport
+    // reads the message first, and took the frame for a corrupt one: a failing
+    // INSERT ran again on one connection after another, until the session
+    // failed with the UTF-8 error in place of the server's.
+    const connections = [
+      new FakeConnection("primary"),
+      new FakeConnection("secondary"),
+    ];
+    let opened = 0;
+    const session = await connectQwpEgressSession(
+      async () => {
+        const connection = connections[opened++];
+        if (!connection) throw new Error("no connection available");
+        queueMicrotask(() =>
+          connection.receive(serverInfo(connection.endpoint)),
+        );
+        return connection;
+      },
+      {
+        reconnect: {
+          failoverMaxAttempts: 1,
+          failoverBackoffInitialMs: 0,
+          failoverBackoffMaxMs: 0,
+        },
+      },
+    );
+    const query = await session.query(
+      "insert into prices select left(label, 4) from items",
+    );
+    const text = Uint8Array.of(0x60, 0x6f, 0x6b, 0x20, 0xed, 0xa0, 0xbd, 0x60);
+    connections[0].receive(
+      encodeQwpFrame(
+        new QwpByteWriter()
+          .writeUint8(QWP_EGRESS_MESSAGE.QUERY_ERROR)
+          .writeBigUint64(query.requestId)
+          .writeUint8(QWP_STATUS.PARSE_ERROR)
+          .writeUint16(text.length)
+          .writeBytes(text)
+          .toUint8Array(),
+      ),
+    );
+    await expect(query.completion).rejects.toMatchObject({
+      name: "QwpEgressQueryError",
+      message: "`ok \uFFFD\uFFFD\uFFFD`",
+    });
+    expect(connections[0].sent).toHaveLength(1);
+    expect(opened).toBe(1);
+
+    // The session goes on, on the same connection.
+    const next = await session.query("select 1");
+    connections[0].receive(resultEnd(next.requestId));
+    await expect(next.completion).resolves.toMatchObject({
+      kind: "result-end",
+    });
+    await session.close();
+  });
+
   it("replays after a malformed RESULT_END even when its socket closes", async () => {
     const first = new FakeConnection("primary");
     const second = new FakeConnection("secondary");

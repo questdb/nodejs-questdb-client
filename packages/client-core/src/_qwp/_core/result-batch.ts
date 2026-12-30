@@ -18,6 +18,7 @@ import {
 } from "./constants";
 import { QwpResultBatchMessage } from "./egress";
 import { QwpProtocolError } from "./errors";
+import { decodeLossyUtf8 } from "./lossy-utf8";
 import { readQwpVarintSmall } from "./varint-number";
 import { decompressQwpZstdFrame } from "./zstd";
 
@@ -32,18 +33,6 @@ const MAX_ROWS_PER_BATCH = 1_048_576;
 // The first QWP version whose column descriptors carry type details: the
 // precision of a DECIMAL column, the dimensions of an array column.
 const TYPE_DETAILS_VERSION = 3;
-// QuestDB stores a VARCHAR as the bytes it was sent, without checking that they
-// are UTF-8: what an ILP sender or a CSV import wrote in Latin-1 keeps its
-// Latin-1 bytes, which the server returns unchanged. Such a value is data, not a
-// malformed frame, so column values decode as a browser decodes the same bytes
-// in `/exec`'s answer: each malformed sequence becomes U+FFFD. The strings the
-// server encodes itself -- names, symbols, messages -- stay strict.
-const UTF8_VALUE_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
-
-/** A VARCHAR or STRING value, with U+FFFD for each malformed UTF-8 sequence. */
-function decodeUtf8Value(value: Uint8Array): string {
-  return UTF8_VALUE_DECODER.decode(value);
-}
 
 export interface QwpDecimalValue {
   unscaled: bigint;
@@ -522,9 +511,9 @@ export class QwpResultColumnView {
   }
 
   /**
-   * A SYMBOL, STRING or VARCHAR value. Each malformed UTF-8 sequence of a
-   * STRING or VARCHAR value becomes U+FFFD, as it does where a browser decodes
-   * the value from `/exec`; `getUtf8View()` returns the bytes the server sent.
+   * A SYMBOL, STRING or VARCHAR value. Each malformed UTF-8 sequence becomes
+   * U+FFFD, as it does where a browser decodes a VARCHAR from `/exec`;
+   * `getUtf8View()` returns the bytes the server sent for a STRING or VARCHAR.
    */
   getString(rowIndex: number): string | null {
     const layout = this.checkedLayout(rowIndex);
@@ -533,7 +522,7 @@ export class QwpResultColumnView {
     }
     this.requireType(layout, QWP_COLUMN_TYPE.VARCHAR, QWP_COLUMN_TYPE.STRING);
     if (layout.isNull(rowIndex)) return null;
-    return decodeUtf8Value(
+    return decodeLossyUtf8(
       variableWidthValue(layout, layout.denseIndex(rowIndex)),
     );
   }
@@ -749,7 +738,7 @@ export class QwpResultColumnView {
         return view!.getBigInt64(dense * 8, true);
       case QWP_COLUMN_TYPE.VARCHAR:
       case QWP_COLUMN_TYPE.STRING:
-        return decodeUtf8Value(variableWidthValue(layout, dense));
+        return decodeLossyUtf8(variableWidthValue(layout, dense));
       case QWP_COLUMN_TYPE.BINARY:
         return variableWidthValue(layout, dense);
       case QWP_COLUMN_TYPE.SYMBOL:
@@ -1443,7 +1432,7 @@ function readStringValues(
   const values = new Array<string | Uint8Array>(count);
   for (let index = 0; index < count; index++) {
     const value = bytes.subarray(offsets[index], offsets[index + 1]);
-    values[index] = binary ? value.slice() : decodeUtf8Value(value);
+    values[index] = binary ? value.slice() : decodeLossyUtf8(value);
   }
   return values;
 }
@@ -2209,7 +2198,7 @@ export class QwpResultBatchDecoder {
       const local = layout.localSymbols;
       for (let index = 0; index < size; index++) {
         const length = readCount(reader, reader.remaining, "symbol length");
-        local.push(reader.readUtf8(length, "symbol"));
+        local.push(decodeLossyUtf8(reader.readBytes(length, "symbol")));
       }
       dictionary = local;
     }
@@ -2489,7 +2478,9 @@ export class QwpResultBatchDecoder {
     }
     for (let index = 0; index < count; index++) {
       const length = readCount(reader, reader.remaining, "symbol length");
-      this.symbolDictionary.push(reader.readUtf8(length, "symbol"));
+      this.symbolDictionary.push(
+        decodeLossyUtf8(reader.readBytes(length, "symbol")),
+      );
     }
   }
 
@@ -2507,7 +2498,7 @@ export class QwpResultBatchDecoder {
       const local = new Array<string>(size);
       for (let index = 0; index < size; index++) {
         const length = readCount(reader, reader.remaining, "symbol length");
-        local[index] = reader.readUtf8(length, "symbol");
+        local[index] = decodeLossyUtf8(reader.readBytes(length, "symbol"));
       }
       dictionary = local;
     }

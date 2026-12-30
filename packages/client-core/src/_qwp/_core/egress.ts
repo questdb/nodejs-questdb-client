@@ -18,6 +18,7 @@ import {
 } from "./constants";
 import { decodeQwpFrameUpTo, QwpFrameHeader } from "./frame";
 import { QwpProtocolError } from "./errors";
+import { decodeLossyUtf8 } from "./lossy-utf8";
 import { readQwpVarint, readQwpVarintNumber, writeQwpVarint } from "./varint";
 
 export interface QwpQueryRequest {
@@ -718,7 +719,10 @@ function decodeEgressMessage(
       const requestId = reader.readBigUint64("query error request ID");
       const status = reader.readUint8("query error status");
       const length = reader.readUint16("query error message length");
-      const message = reader.readUtf8(length, "query error message");
+      // It may quote a value that SQL cut inside a surrogate pair.
+      const message = decodeLossyUtf8(
+        reader.readBytes(length, "query error message"),
+      );
       const error: QwpQueryErrorMessage = {
         ...header,
         kind: "query-error",
