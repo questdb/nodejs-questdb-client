@@ -2168,7 +2168,9 @@ describe("QWP result batch decoder", () => {
       const width = Math.ceil(precisionBits / 8);
       const mask = (1n << BigInt(precisionBits)) - 1n;
       const padding = BigInt.asUintN(width * 8, ~mask);
-      const expected = [0n, 1n, mask, 0x5a5a5a5a5a5a5a5an & mask];
+      // The last value's bytes all differ, so that one read from another's
+      // place shows.
+      const expected = [0n, 1n, mask, 0x0123456789abcdefn & mask];
       const message = storedValues(
         QWP_COLUMN_TYPE.GEOHASH,
         (payload) => writeQwpVarint(payload, precisionBits),
@@ -4975,17 +4977,21 @@ describe("QwpEgressSession query details", () => {
     expect(await capture(DETAILS, { omitBinaryValues: true })).toEqual(
       flagged(QWP_QUERY_FLAG_OMIT_BINARY_VALUES),
     );
-    // The window values follow the flags, skip_rows first; 300 takes two
-    // varint bytes.
-    // Every flag bit but 0x02, which per-query timeouts own.
+    // Every flag bit but 0x02, which per-query timeouts own. The window values
+    // follow the flags, skip_rows first; 300 takes two varint bytes. Then come
+    // the account, the user's empty name, and the variables.
     expect(
       await capture(DETAILS, {
         ...ALL_DETAILS,
         resetDictionary: true,
         skipRows: 300,
         maxRows: 0n,
+        variables: "@a := 1",
       }),
-    ).toEqual([0xfd, 0x07, 0xac, 0x02, 0x00, 0x00]);
+    ).toEqual([
+      ...[0xfd, 0x0f, 0xac, 0x02, 0x00, 0x00, 7],
+      ...new TextEncoder().encode("@a := 1"),
+    ]);
     // Skipping no rows is no row window.
     expect(await capture(DETAILS, { skipRows: 0, maxRows: 5 })).toEqual(
       flagged(QWP_QUERY_FLAG_MAX_ROWS, 5),
