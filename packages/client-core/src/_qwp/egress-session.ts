@@ -279,8 +279,9 @@ export interface QwpEgressQueryOptions {
    * account, and the query fails when not. A query that fails, for that or any
    * other reason, leaves the session the account it had. After one that
    * succeeds, or is cancelled while it runs, the session runs as the account
-   * the server reports, as after any query. For a pool of sessions that share
-   * one account: name it with each query.
+   * the server reports, as after any query, or as the one named here if the
+   * connection of a cancelled query ends before the server reports any. For a
+   * pool of sessions that share one account: name it with each query.
    *
    * The name goes to the server verbatim, and must not hold a lone UTF-16
    * surrogate. A name needs a server that speaks QWP version 3 and advertises
@@ -1757,7 +1758,8 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * keeps its account, and the next query that names the refused one fails too.
    * The session also keeps its account when a query fails whose options named
    * one, for whatever reason, while one cancelled as it runs counts like one
-   * that succeeds. The server reports the account with the last frame of each
+   * that succeeds, even if its connection ends before the server has reported
+   * its account. The server reports the account with the last frame of each
    * query, before the query's `completion` settles, and the session names it
    * with each query, so it holds across failover reconnects. A report does not
    * undo a {@link setServiceAccount} call made after its query was sent, or
@@ -2615,6 +2617,31 @@ export class QwpEgressSession implements QwpEgressQueryControl {
   }
 
   /**
+   * Takes the account of a query that was cancelled, left or ran out of time
+   * while the server ran it, and whose connection ended before the server could
+   * report the account. It counts like one that succeeded, as it does when the
+   * server ends it in time: how long the server takes must not decide the
+   * account of the next query. As in adoptServiceAccount(), only a query whose
+   * options name an account changes the session's this way, and a newer
+   * setServiceAccount() call wins. A request that never left ran as nobody, and
+   * an endpoint that cannot read the account reports none, however it ends.
+   */
+  private takeUnreportedServiceAccount(): void {
+    const request = this.activeRequest;
+    if (
+      !request?.sent ||
+      !request.namesServiceAccount ||
+      request.serviceAccountEpoch !== this.serviceAccountEpoch ||
+      (this.responseQueryFlags & QWP_QUERY_FLAG_SERVICE_ACCOUNT) === 0
+    ) {
+      return;
+    }
+    this.unheardRefusal = undefined;
+    this.currentServiceAccount = request.serviceAccount;
+    this.accountFromConnection = false;
+  }
+
+  /**
    * Whether the request runs as an account its connection does not open as,
    * which only a server that reads the account a query names runs it as. Null
    * is the account the connection opened as, and so are the account a
@@ -2752,7 +2779,9 @@ export class QwpEgressSession implements QwpEgressQueryControl {
       return;
     }
     // A no-op for a consumer that has already retired. A cancellation the
-    // application asked for first is still reported as its own.
+    // application asked for first is still reported as its own, and the lost
+    // connection can no longer report the account that query ran as.
+    if (query.cancelledByUser) this.takeUnreportedServiceAccount();
     query.retire(query.cancelledByUser ? query.cancelledError() : error);
     this.clearCancelDrain(query.requestId);
     if (this.connection instanceof QwpReconnectingEgressConnection) {
@@ -2811,6 +2840,7 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     // Its terminal response arrived before the connection went, and decides.
     // If the session rejects it, consumeMessages() settles the query again.
     if (connection.hasPendingTerminal(query.requestId)) return;
+    this.takeUnreportedServiceAccount();
     // A no-op for a consumer that has already retired.
     query.retire(query.timeoutError());
     this.clearCancelDrain(query.requestId);

@@ -62,6 +62,7 @@ import {
   QwpFailoverError,
   type QwpSenderError,
   QwpEgressQueryError,
+  QwpEgressQueryTimeoutError,
   QwpEgressRowWindowUnsupportedError,
   QwpEgressServiceAccountUnsupportedError,
   QwpEgressVariablesUnsupportedError,
@@ -9117,6 +9118,31 @@ describe("QWP egress reconnect and replay", () => {
           await session.close();
         });
 
+        it("keeps its account when a query that names another never left", async () => {
+          // Its timeout ended it while the reconnect held its request, so no
+          // server ran anything as the account it names.
+          const { session, second, connect, drop } = await outage(
+            v3,
+            "analytics",
+          );
+          await drop();
+          await expect(
+            session.query("select 1", {
+              serviceAccount: "reporting",
+              timeoutMs: 20,
+            }),
+          ).rejects.toBeInstanceOf(QwpEgressQueryTimeoutError);
+          connect();
+          const next = await session.query("select 2");
+          await vi.waitFor(() =>
+            expect(second.sent).toEqual([
+              naming(next.requestId, "select 2", "analytics"),
+            ]),
+          );
+          expect(session.serviceAccount).toBe("analytics");
+          await session.close();
+        });
+
         it("replays a query already sent as the account it was sent as", async () => {
           // The server may have run it as that account before the connection
           // was lost, so its replay does not take another.
@@ -9238,6 +9264,245 @@ describe("QWP egress reconnect and replay", () => {
           // The sweep covers both sides of the turn the request leaves in.
           expect(withdrawn).toBeGreaterThan(0);
           expect(sent).toBeGreaterThan(0);
+        });
+      });
+
+      describe("of a query whose connection ends before the server reports it", () => {
+        // A query cancelled while it runs counts like one that succeeded, so
+        // the session goes on as the account its options named. The server
+        // reports that account with the query's last frame, which never comes
+        // once the connection is lost, or replaced for not draining the query.
+        // The session used to keep the account it had then: how soon the
+        // server ended the query decided whose rights the next statement had.
+        const SQL = "insert into t values (1)";
+
+        it.each([
+          ["leaving its iteration", "not drained", "reporting", null],
+          ["leaving its iteration", "not drained", null, "analytics"],
+          ["leaving its iteration", "lost", "reporting", null],
+          ["leaving its iteration", "lost", null, "analytics"],
+          ["its timeout", "not drained", "reporting", null],
+          ["its timeout", "not drained", null, "analytics"],
+          ["its timeout", "lost", "reporting", null],
+          ["its timeout", "lost", null, "analytics"],
+          // A lost query ended with cancel() is replayed with its CANCEL.
+          ["cancel()", "not drained", "reporting", null],
+          ["cancel()", "not drained", null, "analytics"],
+        ] as const)(
+          "takes it after %s, connection %s, option %s",
+          async (how, connectionEnd, option, before) => {
+            vi.useFakeTimers();
+            try {
+              const { session, connections } = await failoverSession(
+                [FLAGS, FLAGS],
+                undefined,
+                [v3, v3],
+              );
+              const [first, second] = connections as VersionedFakeConnection[];
+              session.setServiceAccount(before);
+              const query = await session.query("select * from x", {
+                serviceAccount: option,
+                ...(how === "its timeout" ? { timeoutMs: 25 } : {}),
+              });
+              const outcome = query.completion.catch(
+                (caught: unknown) => caught,
+              );
+              if (how === "its timeout") {
+                await vi.advanceTimersByTimeAsync(25);
+              } else if (how === "cancel()") {
+                await query.cancel();
+              } else {
+                await query[Symbol.asyncIterator]().return!();
+              }
+              if (connectionEnd === "lost") first.drop();
+              // The grace period of a timeout, then the drain bound.
+              else await vi.advanceTimersByTimeAsync(10_000);
+              await expect(outcome).resolves.toBeInstanceOf(Error);
+
+              const next = await session.query(SQL);
+              expect(second.sent).toEqual([
+                naming(next.requestId, SQL, option ?? ""),
+              ]);
+              expect(session.serviceAccount).toBe(option);
+              await session.close();
+            } finally {
+              vi.useRealTimers();
+            }
+          },
+        );
+
+        /** Runs a query whose report tells the session the cookie's account. */
+        async function readFromConnection(
+          session: Awaited<ReturnType<typeof connectQwpEgressSession>>,
+          connection: VersionedFakeConnection,
+        ) {
+          connection.serviceAccountReport = "cookie";
+          const opening = await session.query("select 1");
+          connection.receive(resultEnd(opening.requestId));
+          await opening.completion;
+          expect(session.serviceAccount).toBe("cookie");
+        }
+
+        it("takes it from a cancelled query that the replacement cannot run", async () => {
+          // The cancellation is the outcome, not the endpoint, so the query
+          // counts like any other cancelled one. Its account is a choice, which
+          // the endpoint cannot be held to: unlike the cookie's before it, it
+          // is refused there rather than sent without a name.
+          const { session, connections } = await failoverSession(
+            [FLAGS, FLAGS],
+            undefined,
+            [v3, QWP_VERSION],
+          );
+          const [first, second] = connections as VersionedFakeConnection[];
+          await readFromConnection(session, first);
+          const query = await session.query("select * from x", {
+            serviceAccount: "reporting",
+          });
+          await query.cancel();
+          first.drop();
+          await expect(query.completion).rejects.toMatchObject({
+            name: "QwpEgressQueryError",
+            status: QWP_STATUS.CANCELLED,
+          });
+          expect(session.serviceAccount).toBe("reporting");
+          await expect(session.query(SQL)).rejects.toBeInstanceOf(
+            QwpEgressServiceAccountUnsupportedError,
+          );
+          expect(second.sent).toEqual([]);
+          await session.close();
+        });
+
+        it("leaves the session's own alone when the query fails on the replacement", async () => {
+          // Nobody cancelled the query: it fails, as the replacement cannot run
+          // it as the account it names, and a failed query changes no account.
+          const { session, connections } = await failoverSession(
+            [FLAGS, FLAGS],
+            undefined,
+            [v3, QWP_VERSION],
+          );
+          const [first, second] = connections as VersionedFakeConnection[];
+          const query = await session.query("select * from x", {
+            serviceAccount: "reporting",
+          });
+          first.drop();
+          await expect(query.completion).rejects.toBeInstanceOf(
+            QwpEgressServiceAccountUnsupportedError,
+          );
+          expect(session.serviceAccount).toBeNull();
+          const next = await session.query(SQL);
+          await vi.waitFor(() =>
+            expect(second.sent).toEqual([
+              encodeQwpQueryRequest({ requestId: next.requestId, sql: SQL }),
+            ]),
+          );
+          await session.close();
+        });
+
+        it("does not let a refusal read late undo it", async () => {
+          const { session, connections } = await failoverSession(
+            [FLAGS, FLAGS],
+            undefined,
+            [v3, v3],
+          );
+          const [first, second] = connections as VersionedFakeConnection[];
+          session.setServiceAccount("analytics");
+          const refused = await session.query("select 1");
+          first.receive(
+            ending(QWP_EGRESS_MESSAGE.QUERY_ERROR, refused.requestId),
+          );
+          await vi.waitFor(() => expect(refused.isDone()).toBe(true));
+          const query = await session.query("select * from x", {
+            serviceAccount: "reporting",
+          });
+          await query[Symbol.asyncIterator]().return!();
+          first.drop();
+          await vi.waitFor(() =>
+            expect(session.serviceAccount).toBe("reporting"),
+          );
+          await expect(refused.completion).rejects.toBeInstanceOf(
+            QwpEgressQueryError,
+          );
+          const next = await session.query(SQL);
+          await vi.waitFor(() =>
+            expect(second.sent).toEqual([
+              naming(next.requestId, SQL, "reporting"),
+            ]),
+          );
+          expect(session.serviceAccount).toBe("reporting");
+          await session.close();
+        });
+
+        it("keeps the account set since", async () => {
+          const { session, connections } = await failoverSession(
+            [FLAGS, FLAGS],
+            undefined,
+            [v3, v3],
+          );
+          const [first, second] = connections as VersionedFakeConnection[];
+          const query = await session.query("select * from x", {
+            serviceAccount: "reporting",
+          });
+          session.setServiceAccount("writer");
+          await query[Symbol.asyncIterator]().return!();
+          first.drop();
+          const next = await session.query(SQL);
+          await vi.waitFor(() =>
+            expect(second.sent).toEqual([
+              naming(next.requestId, SQL, "writer"),
+            ]),
+          );
+          expect(session.serviceAccount).toBe("writer");
+          await session.close();
+        });
+
+        it("leaves the session's own alone when the query's options name none", async () => {
+          // The session only read its account from the connection, so a version
+          // 1 endpoint is sent its queries without a name. Taken as if the
+          // options had chosen it, the account would be refused there.
+          const { session, connections } = await failoverSession(
+            [FLAGS, FLAGS],
+            undefined,
+            [v3, QWP_VERSION],
+          );
+          const [first, second] = connections as VersionedFakeConnection[];
+          await readFromConnection(session, first);
+          const query = await session.query("select * from x");
+          await query[Symbol.asyncIterator]().return!();
+          first.drop();
+          const next = await session.query(SQL);
+          await vi.waitFor(() =>
+            expect(second.sent).toEqual([
+              encodeQwpQueryRequest({ requestId: next.requestId, sql: SQL }),
+            ]),
+          );
+          expect(session.serviceAccount).toBe("cookie");
+          await session.close();
+        });
+
+        it("keeps the session's own when the endpoint reports none anyway", async () => {
+          // A version 1 endpoint reads and reports no account, so there a query
+          // changes the session's however it ends.
+          const { session, connections } = await failoverSession(
+            [FLAGS, FLAGS],
+            undefined,
+            [QWP_VERSION, v3],
+          );
+          const [first, second] = connections as VersionedFakeConnection[];
+          session.setServiceAccount("analytics");
+          const query = await session.query("select * from x", {
+            serviceAccount: null,
+          });
+          await query[Symbol.asyncIterator]().return!();
+          first.drop();
+          await vi.waitFor(() => expect(session.serverInfo?.version).toBe(v3));
+          const next = await session.query(SQL);
+          await vi.waitFor(() =>
+            expect(second.sent).toEqual([
+              naming(next.requestId, SQL, "analytics"),
+            ]),
+          );
+          expect(session.serviceAccount).toBe("analytics");
+          await session.close();
         });
       });
 
