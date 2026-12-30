@@ -5654,6 +5654,10 @@ describe("QwpEgressSession query details", () => {
         QWP_STATUS.SECURITY_ERROR,
       );
 
+    /** The end of a query that ran as the account it asked for, and failed. */
+    const invalidColumn = (requestId: bigint): Uint8Array =>
+      queryError(requestId, "Invalid column", QWP_STATUS.PARSE_ERROR);
+
     it("names the account with every query and takes the one each reports", async () => {
       // As ASSUME SERVICE ACCOUNT, EXIT SERVICE ACCOUNT and a revoked grant
       // leave the connection: the session takes the account a query reports
@@ -5898,6 +5902,23 @@ describe("QwpEgressSession query details", () => {
         "sa",
       ],
       [
+        "a result that ran as the user",
+        "select 1",
+        { serviceAccount: null },
+        "sa",
+        (requestId: bigint) => resultEnd(requestId, 0n),
+        null,
+      ],
+      [
+        "a cancelled query that ran as the user",
+        "select 1",
+        { serviceAccount: null },
+        "sa",
+        (requestId: bigint) =>
+          queryError(requestId, "cancelled", QWP_STATUS.CANCELLED),
+        null,
+      ],
+      [
         // of a connection that a browser's cookie opened as the account
         "a cancelled query that names none",
         "select 1",
@@ -5928,7 +5949,8 @@ describe("QwpEgressSession query details", () => {
       async (_kind, sql, options, before, end, after) => {
         // Leaving iteration abandons the query while the server still runs it.
         // The next query waits for it to drain, and runs as the account it
-        // leaves, whether or not anybody still reads its outcome.
+        // leaves, whether or not anybody still reads its outcome, and whether
+        // the server heard the CANCEL or had finished the query already.
         const { connection, session } = await openSession();
         session.setServiceAccount(before);
         const left = await session.query(sql, options);
@@ -6213,31 +6235,37 @@ describe("QwpEgressSession query details", () => {
       await session.close();
     });
 
-    it("runs as the account a failed query's options named unless it was refused", async () => {
-      // The server ran the query as that account, so the session goes on as it,
-      // as after a query that succeeds. Null is the account the connection
-      // opened as, the user here, which the server reports as "".
-      const { connection, session } = await openSession();
-      for (const [named, after] of [
-        ["sb", "sb"],
-        [null, null],
-      ] as const) {
+    it.each<[string, string | null, string, (id: bigint) => Uint8Array]>([
+      ["one it names", "sb", "sb", invalidColumn],
+      ["the user", null, "", invalidColumn],
+      // of a connection that a browser's cookie opened as an account
+      ["the cookie's", null, "cookie", invalidColumn],
+      // which the user may no longer assume: the server reports the user
+      ["a refused cookie's", null, "", refusal],
+    ])(
+      "keeps its account when a query whose option asks for %s fails",
+      async (_kind, option, reported, end) => {
+        // Nothing refused the session's own account. It used to go on as the
+        // option's: after the last of these, its queries were refused in turn,
+        // and ran as the cookie's account once the user might assume it again.
+        const { connection, session } = await openSession();
         session.setServiceAccount("sa");
-        connection.serviceAccountReport = named ?? "";
-        const failed = await run(
-          connection,
-          session,
-          "select nosuch",
-          (requestId) =>
-            queryError(requestId, "Invalid column", QWP_STATUS.PARSE_ERROR),
-          { serviceAccount: named },
-        );
-        expect(failed.tail).toEqual(namingAccount(named ?? ""));
-        expect(failed.outcome).toBeInstanceOf(QwpEgressQueryError);
-        expect(session.serviceAccount).toBe(after);
-      }
-      await session.close();
-    });
+        connection.serviceAccountReport = reported;
+        const failed = await run(connection, session, "select nosuch", end, {
+          serviceAccount: option,
+        });
+        expect(failed.tail).toEqual(namingAccount(option ?? ""));
+        expect(failed.outcome).toMatchObject({
+          name: "QwpEgressQueryError",
+          serviceAccount: reported,
+        });
+        expect(session.serviceAccount).toBe("sa");
+        expect(
+          (await run(connection, session, "insert into t values (1)")).tail,
+        ).toEqual(namingAccount("sa"));
+        await session.close();
+      },
+    );
 
     it("takes the account a statement leaves whatever account its options name", async () => {
       // An ASSUME or EXIT reports another account than the one it ran as, as a

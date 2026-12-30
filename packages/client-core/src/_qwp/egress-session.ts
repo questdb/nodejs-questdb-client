@@ -276,10 +276,11 @@ export interface QwpEgressQueryOptions {
    * The service account this query runs as instead of the session's, see
    * {@link QwpEgressSession.serviceAccount}: a name, or null for the account
    * the connection opened as. The server checks that the user may assume the
-   * account, and the query fails when not. A refused name is the query's alone:
-   * the session keeps the account it had. Otherwise the session runs as the
-   * account the server reports afterwards, as after any query. For a pool of
-   * sessions that share one account: name it with each query.
+   * account, and the query fails when not. A query that fails, for that or any
+   * other reason, leaves the session the account it had. After one that
+   * succeeds, or is cancelled while it runs, the session runs as the account
+   * the server reports, as after any query. For a pool of sessions that share
+   * one account: name it with each query.
    *
    * The name goes to the server verbatim, and must not hold a lone UTF-16
    * surrogate. A name needs a server that speaks QWP version 3 and advertises
@@ -555,8 +556,8 @@ export class QwpEgressQueryError extends Error {
     /**
      * The service account the connection runs as after the failed query, ""
      * for the user the session authenticated as. The session takes it, unless
-     * a newer setServiceAccount() call has replaced it or the server refused
-     * the account the query's options named, see
+     * a newer setServiceAccount() call has replaced it, or the query's options
+     * named an account and it failed rather than being cancelled, see
      * {@link QwpEgressSession.serviceAccount}. Present when the server
      * reported it, as it does for a query of a version 3 connection; absent
      * when it rejected the request before reading it, which changes no
@@ -1754,15 +1755,16 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * that leaves without it, or that the query's timeout has released, would
    * not learn that later statements run as another account. The session then
    * keeps its account, and the next query that names the refused one fails too.
-   * The session also keeps its account when the server refuses one that a
-   * query's options named. The server reports the account with the last frame
-   * of each query, before the query's `completion` settles, and the session
-   * names it with each query, so it holds across failover reconnects. A report
-   * does not undo a {@link setServiceAccount} call made after its query was
-   * sent, or after `query()` was called with an account in its options: the
-   * account set then is the newer choice. A session whose connection opened as
-   * a service account reads that account once a query has reported it. On such
-   * a connection, `EXIT SERVICE ACCOUNT` lasts until the next query, which runs
+   * The session also keeps its account when a query fails whose options named
+   * one, for whatever reason, while one cancelled as it runs counts like one
+   * that succeeds. The server reports the account with the last frame of each
+   * query, before the query's `completion` settles, and the session names it
+   * with each query, so it holds across failover reconnects. A report does not
+   * undo a {@link setServiceAccount} call made after its query was sent, or
+   * after `query()` was called with an account in its options: the account set
+   * then is the newer choice. A session whose connection opened as a service
+   * account reads that account once a query has reported it. On such a
+   * connection, `EXIT SERVICE ACCOUNT` lasts until the next query, which runs
    * as the account the connection opened as again: only an `/exec` request can
    * clear the cookie.
    *
@@ -2553,8 +2555,9 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * settles: "" for the user. Undefined, when the frame carries none, changes
    * nothing, and so does a report that a setServiceAccount() call made after
    * the query took its account has overtaken: that call is the newer choice,
-   * and the next query names it. A refusal changes the account only once the
-   * query's consumer has heard of it.
+   * and the next query names it. A query that fails as an account its options
+   * named changes nothing either, and one refused the session's own account
+   * changes it only once its consumer has heard of that.
    */
   private adoptServiceAccount(
     query: QwpEgressQuery,
@@ -2564,28 +2567,38 @@ export class QwpEgressSession implements QwpEgressQueryControl {
     const request = this.activeRequest;
     if (reported === undefined || !request) return;
     if (request.serviceAccountEpoch !== this.serviceAccountEpoch) return;
-    // A failed query that reports another account than it named was refused the
-    // one it named. When its options named that one, the session's own was not
-    // refused, and stays. When it was the session's, it stays until a consumer
-    // has the error: one that was released, or that left without reading it,
-    // would not learn that its next statement runs as the user. The queries up
-    // to then name the refused account too, and are refused in turn.
-    if (
-      message.kind === "query-error" &&
-      request.serviceAccount !== null &&
-      reported !== request.serviceAccount
-    ) {
-      if (query.retired || request.namesServiceAccount) return;
-      const refusal = (this.unheardRefusal ??= {});
-      query.whenFailureHeard(() => {
-        // Settled since: by a setServiceAccount() call, by a query that ran, or
-        // by another consumer that heard of the same refusal.
-        if (this.unheardRefusal !== refusal) return;
-        this.unheardRefusal = undefined;
-        this.currentServiceAccount = reported === "" ? null : reported;
-        this.accountFromConnection = false;
-      });
-      return;
+    if (message.kind === "query-error") {
+      if (request.namesServiceAccount) {
+        // A query that fails leaves the session the account it had, whether or
+        // not the server refused the one its options named. The report cannot
+        // always tell: an option of null may be refused the account that a
+        // browser's cookie opened the connection as, and then reports the user,
+        // as any failure on a connection of the user does. A cancelled query did
+        // run, and counts like one that succeeded. An abandoned one ends either
+        // way, depending on when the server hears the CANCEL, which must not
+        // decide the account of the next query.
+        if (message.status !== QWP_STATUS.CANCELLED) return;
+      } else if (
+        request.serviceAccount !== null &&
+        reported !== request.serviceAccount
+      ) {
+        // Reporting another account than it named, the query was refused the
+        // session's. The session still keeps it until a consumer has the error:
+        // one that was released, or that left without reading it, would not learn
+        // that its next statement runs as the user. The queries up to then name
+        // the refused account too, and are refused in turn.
+        if (query.retired) return;
+        const refusal = (this.unheardRefusal ??= {});
+        query.whenFailureHeard(() => {
+          // Settled since: by a setServiceAccount() call, by a query that ran,
+          // or by another consumer that heard of the same refusal.
+          if (this.unheardRefusal !== refusal) return;
+          this.unheardRefusal = undefined;
+          this.currentServiceAccount = reported === "" ? null : reported;
+          this.accountFromConnection = false;
+        });
+        return;
+      }
     }
     this.unheardRefusal = undefined;
     this.currentServiceAccount = reported === "" ? null : reported;

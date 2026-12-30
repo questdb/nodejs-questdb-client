@@ -2001,11 +2001,12 @@ const report = await session.query(sql, { serviceAccount: "reporting" });
   stream destroyed before it was read, or that the query's timeout has released,
   would not learn that later statements run as another account. The session then
   keeps its account, and the next query that names the refused one fails too.
-- An account that a query's `serviceAccount` option names is that query's alone
-  until the server accepts it. When the server refuses it, the query fails, and
-  the session keeps the account it had: the next query without the option runs as
-  that one. When the server accepts it, the session runs as it from then on, even
-  if the query fails for another reason.
+- When a query with a `serviceAccount` option fails, because the server refuses
+  the account or for any other reason, the session keeps the account it had: the
+  next query without the option runs as that one. When the query succeeds, the
+  session runs as the option's account from then on. A query cancelled while it
+  runs, also by its timeout or by leaving its iteration, counts like one that
+  succeeded: the server may have finished it before it heard the `CANCEL`.
 - The server reports the account the connection runs as with the last frame of
   each query, before its `completion` settles: `session.serviceAccount` reads
   it, and a completion and a `QwpEgressQueryError` carry it as
