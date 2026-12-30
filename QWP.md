@@ -1491,9 +1491,9 @@ bytes it was sent, without checking that they are UTF-8, so a value that an ILP
 sender or a CSV import wrote in another encoding, such as Latin-1, comes back
 with those bytes. The client decodes each malformed sequence as U+FFFD, as a
 browser does with the same value from `/exec`, instead of failing the query; a
-column view's `getUtf8View()` returns the bytes as stored. Table and column
-names, symbols and error messages, which the server encodes itself, must be valid
-UTF-8: a malformed one is a `QwpProtocolError`.
+column view's `getUtf8View()` returns the bytes of a VARCHAR as stored. Table and
+column names, symbols and error messages, which the server encodes itself, must be
+valid UTF-8: a malformed one is a `QwpProtocolError`.
 
 ### Bounded reusable result views
 

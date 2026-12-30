@@ -507,9 +507,10 @@ export class QwpResultColumnView {
   }
 
   /**
-   * Zero-copy bytes of a STRING or VARCHAR value, as QuestDB stored them. A
-   * VARCHAR holds whatever bytes it was written with, which need not be valid
-   * UTF-8.
+   * Zero-copy UTF-8 bytes of a STRING or VARCHAR value. Those of a VARCHAR are
+   * the bytes QuestDB stores: whatever it was written with, which need not be
+   * valid UTF-8. A STRING, which QuestDB stores as UTF-16, is encoded by the
+   * server.
    */
   getUtf8View(rowIndex: number): Uint8Array | null {
     const { layout, dense } = this.valuePosition(
@@ -523,7 +524,7 @@ export class QwpResultColumnView {
   /**
    * A SYMBOL, STRING or VARCHAR value. Each malformed UTF-8 sequence of a
    * STRING or VARCHAR value becomes U+FFFD, as it does where a browser decodes
-   * the value from `/exec`; `getUtf8View()` returns the bytes as stored.
+   * the value from `/exec`; `getUtf8View()` returns the bytes the server sent.
    */
   getString(rowIndex: number): string | null {
     const layout = this.checkedLayout(rowIndex);
