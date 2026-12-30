@@ -2183,8 +2183,9 @@ describe("QWP result batch decoder", () => {
   ] as const)(
     "decodes %s values as signed %i-byte integers",
     (_, width, type) => {
-      // Given: both ends of the range, small values of either sign, and values
-      // whose lower words have their top bit set
+      // Given: both ends of the range, small values of either sign, values
+      // whose lower words have their top bit set, and one whose words all
+      // differ, so that one read from another's place shows
       const bits = BigInt(width * 8);
       const values = [
         0n,
@@ -2194,6 +2195,7 @@ describe("QWP result batch decoder", () => {
         -123456789n,
         (1n << 63n) + 5n,
         -(1n << 63n) - 5n,
+        0x0123456789abcdef_fedcba9876543210_0f1e2d3c4b5a6978_8796a5b4c3d2e1f0n,
         (1n << (bits - 1n)) - 1n,
         -(1n << (bits - 1n)),
       ].map((value) => BigInt.asIntN(width * 8, value));
@@ -5981,6 +5983,50 @@ describe("QwpEgressSession query details", () => {
       expect(session.serviceAccount).toBe("sa");
       await session.close();
     });
+
+    it.each([
+      ["cancel()", "sa", null],
+      ["cancel()", null, "sb"],
+      ["its timeout", "sa", null],
+      ["its timeout", null, "sb"],
+    ] as const)(
+      "takes the account a query reports that %s ended while its consumer waits, option %s",
+      async (ending, option, before) => {
+        // The server honoured the CANCEL, and the consumer, unlike one that
+        // left, still waits for the outcome. A cancelled query counts like one
+        // that succeeded either way.
+        vi.useFakeTimers();
+        try {
+          const { connection, session } = await openSession();
+          session.setServiceAccount(before);
+          const query = await session.query("select 1", {
+            serviceAccount: option,
+            ...(ending === "its timeout" ? { timeoutMs: 25 } : {}),
+          });
+          const outcome = query.completion.catch((caught: unknown) => caught);
+          if (ending === "cancel()") await query.cancel();
+          else await vi.advanceTimersByTimeAsync(25);
+          expect(query.isDone()).toBe(false);
+
+          connection.serviceAccountReport = option ?? "";
+          connection.receive(
+            queryError(query.requestId, "cancelled", QWP_STATUS.CANCELLED),
+          );
+          await expect(outcome).resolves.toBeInstanceOf(
+            ending === "cancel()"
+              ? QwpEgressQueryError
+              : QwpEgressQueryTimeoutError,
+          );
+          expect(session.serviceAccount).toBe(option);
+          expect((await run(connection, session, "select 2")).tail).toEqual(
+            namingAccount(option ?? ""),
+          );
+          await session.close();
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
 
     it.each([
       [
