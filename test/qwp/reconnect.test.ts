@@ -9332,6 +9332,49 @@ describe("QWP egress reconnect and replay", () => {
           },
         );
 
+        it.each([
+          ["not drained", "reporting", null],
+          ["not drained", null, "analytics"],
+          ["lost", "reporting", null],
+          ["lost", null, "analytics"],
+        ] as const)(
+          "takes it after a queryViews() callback threw, connection %s, option %s",
+          async (connectionEnd, option, before) => {
+            // The callback's error cancels the query, as leaving iteration does.
+            vi.useFakeTimers();
+            try {
+              const { session, connections } = await failoverSession(
+                [FLAGS, FLAGS],
+                undefined,
+                [v3, v3],
+              );
+              const [first, second] = connections as VersionedFakeConnection[];
+              session.setServiceAccount(before);
+              const thrown = new Error("consumer failed");
+              const query = await session.queryViews(
+                "select * from x",
+                () => {
+                  throw thrown;
+                },
+                { serviceAccount: option },
+              );
+              first.receive(emptyResultBatch(query.requestId));
+              await expect(query.completion).rejects.toBe(thrown);
+              if (connectionEnd === "lost") first.drop();
+              else await vi.advanceTimersByTimeAsync(5_000); // the drain bound
+
+              const next = await session.query(SQL);
+              expect(second.sent).toEqual([
+                naming(next.requestId, SQL, option ?? ""),
+              ]);
+              expect(session.serviceAccount).toBe(option);
+              await session.close();
+            } finally {
+              vi.useRealTimers();
+            }
+          },
+        );
+
         /** Runs a query whose report tells the session the cookie's account. */
         async function readFromConnection(
           session: Awaited<ReturnType<typeof connectQwpEgressSession>>,
@@ -9677,6 +9720,16 @@ describe("QWP egress reconnect and replay", () => {
           );
           first.receive(resultEnd(named.requestId));
           await named.completion;
+          // So it does after a query that fails as that account, which nothing
+          // refused.
+          const failing = await session.query("select nosuch");
+          first.receive(
+            ending(QWP_EGRESS_MESSAGE.QUERY_ERROR, failing.requestId),
+          );
+          await expect(failing.completion).rejects.toBeInstanceOf(
+            QwpEgressQueryError,
+          );
+          expect(session.serviceAccount).toBe("svc");
 
           const query = await session.query("select 3");
           first.drop();

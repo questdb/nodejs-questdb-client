@@ -6120,6 +6120,45 @@ describe("QwpEgressSession query details", () => {
       },
     );
 
+    it.each([
+      ["honoured the CANCEL", "sb"],
+      ["honoured the CANCEL", null],
+      ["had ended the result", "sb"],
+      ["had ended the result", null],
+    ] as const)(
+      "takes the account of a views query whose callback threw when the server %s, option %s",
+      async (how, option) => {
+        // The completion rejects with the callback's error, but the server
+        // failed nothing: the client cancelled the query, as it does one whose
+        // consumer leaves iteration. Whether the server heard the CANCEL or had
+        // finished the query already must not decide the account of the next.
+        const { connection, session } = await openSession();
+        session.setServiceAccount("sa");
+        const thrown = new Error("consumer failed");
+        const query = await session.queryViews(
+          "select * from x",
+          () => {
+            throw thrown;
+          },
+          { serviceAccount: option },
+        );
+        connection.receive(firstResultBatch(query.requestId));
+        await expect(query.completion).rejects.toBe(thrown);
+
+        connection.serviceAccountReport = option ?? "";
+        connection.receive(
+          how === "honoured the CANCEL"
+            ? queryError(query.requestId, "cancelled", QWP_STATUS.CANCELLED)
+            : resultEnd(query.requestId),
+        );
+        expect((await run(connection, session, "select 2")).tail).toEqual(
+          namingAccount(option ?? ""),
+        );
+        expect(session.serviceAccount).toBe(option);
+        await session.close();
+      },
+    );
+
     it.each(["leaving iteration", "its timeout"] as const)(
       "reports a refused account with the next query when %s released the first",
       async (released) => {
