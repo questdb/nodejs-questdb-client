@@ -464,6 +464,20 @@ describe("QWP frame envelope", () => {
     expect(() => decodeQwpFrame(badLength)).toThrow(/length mismatch/i);
   });
 
+  it("keeps decodeQwpFrame safe to pass straight to map", () => {
+    // map() and Array.from() hand their callback the index as a second
+    // argument. Read as the highest version to accept, index 0 would reject the
+    // first frame, valid as it is.
+    const frames = [1, 2, 3].map((length) =>
+      encodeQwpFrame(new Uint8Array(length)),
+    );
+    const decoded = frames.map((_, index) =>
+      expect.objectContaining({ version: 1, payloadLength: index + 1 }),
+    );
+    expect(frames.map(decodeQwpFrame)).toEqual(decoded);
+    expect(Array.from(frames, decodeQwpFrame)).toEqual(decoded);
+  });
+
   it("rejects header scalars that cannot be represented on the wire", () => {
     for (const flags of [-255, 1.5, Number.NaN, 256]) {
       expect(() => encodeQwpFrame(new Uint8Array(), flags)).toThrow(

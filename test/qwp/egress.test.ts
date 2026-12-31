@@ -6321,6 +6321,26 @@ describe("QwpEgressSession query details", () => {
       await session.close();
     });
 
+    it("gives up a refused account whichever of its unread refusals is read", async () => {
+      // Until a refusal is read, the queries after it name the account as well
+      // and are refused in turn. Any of them tells its consumer all there is to
+      // know, so the session need not wait for the latest one to be read.
+      const { connection, session } = await openSession();
+      for (const read of [0, 1]) {
+        session.setServiceAccount("sa");
+        const refused = [
+          await refuseUnread(connection, session),
+          await refuseUnread(connection, session),
+        ];
+        expect(session.serviceAccount).toBe("sa");
+        await expect(refused[read].completion).rejects.toBeInstanceOf(
+          QwpEgressQueryError,
+        );
+        expect(session.serviceAccount, `refusal ${read}`).toBeNull();
+      }
+      await session.close();
+    });
+
     it("keeps its account when a query refused another one has no consumer left", async () => {
       // The refused account is the query's own, so the session goes on as the
       // one it had, not as the user the server reports.

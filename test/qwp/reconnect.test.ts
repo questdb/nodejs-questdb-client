@@ -34,6 +34,7 @@ import {
 import {
   QWP_RECONNECT_EVENT_KIND,
   QWP_COLUMN_TYPE,
+  QWP_DEFAULT_EGRESS_BUFFER_POOL_SIZE,
   QWP_EGRESS_CAPABILITY,
   QWP_EGRESS_MAX_VERSION,
   QWP_FLAG_DEFER_COMMIT,
@@ -9506,6 +9507,44 @@ describe("QWP egress reconnect and replay", () => {
         });
       });
 
+      it("keeps its account when a query that named another had failed before its connection was lost", async () => {
+        // The error has arrived, but waits behind more batches than the session
+        // decodes ahead of the consumer, who leaves once the connection is lost.
+        // It still decides: the query failed, so it changes no account. Taken
+        // for a query the server never ended, which counts like one that
+        // succeeded, it would run the next statement as the account it named.
+        const { session, connections, opened } = await failoverSession(
+          [FLAGS, FLAGS],
+          undefined,
+          [v3, v3],
+        );
+        const [first, second] = connections as VersionedFakeConnection[];
+        session.setServiceAccount("analytics");
+        const query = await session.query("select * from x", {
+          serviceAccount: "reporting",
+        });
+        const batches = QWP_DEFAULT_EGRESS_BUFFER_POOL_SIZE + 1;
+        for (let sequence = 0; sequence < batches; sequence++) {
+          first.receive(emptyResultBatch(query.requestId, sequence));
+        }
+        first.serviceAccountReport = "reporting";
+        first.receive(ending(QWP_EGRESS_MESSAGE.QUERY_ERROR, query.requestId));
+        first.drop();
+        await vi.waitFor(() => expect(opened()).toBe(2));
+        expect(query.isDone()).toBe(false);
+        await query[Symbol.asyncIterator]().return!();
+
+        const sql = "insert into t values (1)";
+        const next = await session.query(sql);
+        await vi.waitFor(() =>
+          expect(second.sent).toEqual([
+            naming(next.requestId, sql, "analytics"),
+          ]),
+        );
+        expect(session.serviceAccount).toBe("analytics");
+        await session.close();
+      });
+
       it("replays a query as the account its connections open as on an endpoint that cannot name it", async () => {
         // A browser's sessionBootstrap cookie opens every connection as its
         // service account, which a version 3 endpoint reports. A version 1
@@ -9528,6 +9567,10 @@ describe("QWP egress reconnect and replay", () => {
         await opening.completion;
         expect(session.serviceAccount).toBe("svc");
 
+        // The application chooses it, too. An account the session only read from
+        // its connection goes to such an endpoint without a name whatever its
+        // connections open as, so it would not show that this one does.
+        session.setServiceAccount("svc");
         const query = await session.query("select 2");
         expect(first.sent[1]).toEqual(
           naming(query.requestId, "select 2", "svc"),
@@ -9578,22 +9621,36 @@ describe("QWP egress reconnect and replay", () => {
       }
 
       it.each([
-        ["a result", "select 1", QWP_EGRESS_MESSAGE.RESULT_END],
+        ["a result", "select 1", QWP_EGRESS_MESSAGE.RESULT_END, undefined],
         [
           "a statement",
           "insert into t values (1)",
           QWP_EGRESS_MESSAGE.EXEC_DONE,
+          undefined,
         ],
-        ["a failed query", "select nosuch", QWP_EGRESS_MESSAGE.QUERY_ERROR],
+        [
+          "a failed query",
+          "select nosuch",
+          QWP_EGRESS_MESSAGE.QUERY_ERROR,
+          undefined,
+        ],
         // No ASSUME SERVICE ACCOUNT ends with a result, whatever its SQL holds.
         [
           "a result whose SQL holds the word ASSUME",
           "select 'assume' /* ASSUME service account other */",
           QWP_EGRESS_MESSAGE.RESULT_END,
+          undefined,
+        ],
+        // Null asks for the account the connection opened as, so it chooses none.
+        [
+          "a result of a query whose option is null",
+          "select 1",
+          QWP_EGRESS_MESSAGE.RESULT_END,
+          null,
         ],
       ] as const)(
         "replays a query as an account it only read from %s on an endpoint that cannot name it",
-        async (_kind, sql, kind) => {
+        async (_kind, sql, kind, serviceAccount) => {
           // The cookie of an application's own bootstrapQwpBrowserSession()
           // call opens every connection as its service account, which the
           // session learns from the report of its first query alone. The
@@ -9608,7 +9665,7 @@ describe("QWP egress reconnect and replay", () => {
           );
           const [first, second] = connections as VersionedFakeConnection[];
           first.serviceAccountReport = "svc";
-          const opening = await session.query(sql);
+          const opening = await session.query(sql, { serviceAccount });
           first.receive(ending(kind, opening.requestId));
           await opening.completion.catch(() => undefined);
           expect(session.serviceAccount).toBe("svc");
