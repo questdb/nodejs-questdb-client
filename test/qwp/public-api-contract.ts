@@ -47,6 +47,8 @@ import {
   connectQwpNodeSender,
   connectQwpNodeUdpSender,
   parseQwpNodeClientConfig,
+  QWP_ERROR_SOURCE,
+  QWP_QUERY_FLAG_VARIABLES,
   QwpOwnedByMismatchError,
   QwpUpgradeError,
   retryQwpNodeOrphanSlot,
@@ -69,7 +71,10 @@ import type {
   QwpEgressSession,
   QwpEgressQueryError,
   QwpEgressRowWindowUnsupportedError,
+  QwpEgressServiceAccountUnsupportedError,
+  QwpEgressVariablesUnsupportedError,
   QwpEgressViewQuery,
+  QwpErrorSource,
   QwpQueryCompletion,
   QwpQueryStats,
   QwpSenderError,
@@ -180,12 +185,16 @@ const queryOptionsContract: QwpEgressQueryOptions = {
   errorPosition: true,
   stats: true,
   countRows: true,
+  designatedTimestamp: true,
+  omitBinaryValues: true,
   skipRows: 100,
   maxRows: 50n,
+  serviceAccount: "analytics",
 };
 
 // What the query-details options report: the error's position, and the
-// statistics and whole-result row count on the completion.
+// statistics, whole-result row count and designated timestamp on the
+// completion.
 function queryDetailsContract(
   completion: QwpQueryCompletion,
   error: QwpEgressQueryError,
@@ -194,6 +203,10 @@ function queryDetailsContract(
   const stats: QwpQueryStats | undefined = completion.stats;
   const rowCount: bigint | undefined =
     completion.kind === "result-end" ? completion.rowCount : undefined;
+  const designatedTimestamp: number | undefined =
+    completion.kind === "result-end"
+      ? completion.designatedTimestamp
+      : undefined;
   const timings: readonly bigint[] = stats
     ? [
         stats.compileNanos,
@@ -206,10 +219,59 @@ function queryDetailsContract(
   const position: number | undefined = error.position;
   const unsupportedRequestId: bigint = unsupported.requestId;
   void rowCount;
+  void designatedTimestamp;
   void timings;
   void jitCompiled;
   void position;
   void unsupportedRequestId;
+}
+
+// The service account a session, a lease and a query run as, and what a
+// server that cannot read it reports.
+function serviceAccountContract(
+  session: QwpEgressSession,
+  lease: QwpQueryLease,
+  error: QwpEgressQueryError,
+  unsupported: QwpEgressServiceAccountUnsupportedError,
+  completion: QwpQueryCompletion,
+): void {
+  const sessionAccount: string | null = session.serviceAccount;
+  const leaseAccount: string | null = lease.serviceAccount;
+  session.setServiceAccount("analytics");
+  session.setServiceAccount(null);
+  lease.setServiceAccount("analytics");
+  lease.setServiceAccount(null);
+  const asUser: QwpEgressQueryOptions = { serviceAccount: null };
+  const reported: string | undefined = completion.serviceAccount;
+  const errorReported: string | undefined = error.serviceAccount;
+  const refusedAccount: string = unsupported.serviceAccount;
+  const refusedRequestId: bigint = unsupported.requestId;
+  void sessionAccount;
+  void leaseAccount;
+  void asUser;
+  void reported;
+  void errorReported;
+  void refusedAccount;
+  void refusedRequestId;
+}
+
+// The variables a query declares outside its SQL text, where an error the
+// server reports lies, and what a server that cannot read them reports.
+function variablesContract(
+  error: QwpEgressQueryError,
+  unsupported: QwpEgressVariablesUnsupportedError,
+): void {
+  const declared: QwpEgressQueryOptions = { variables: "@lo := 10" };
+  const none: QwpEgressQueryOptions = { variables: null };
+  const source: QwpErrorSource | undefined = error.errorSource;
+  const inVariables: boolean = source === QWP_ERROR_SOURCE.VARIABLES;
+  const refusedRequestId: bigint = unsupported.requestId;
+  const flag: number = QWP_QUERY_FLAG_VARIABLES;
+  void declared;
+  void none;
+  void inVariables;
+  void refusedRequestId;
+  void flag;
 }
 
 // The query session's own options travel in each runtime's egress options.
@@ -694,6 +756,8 @@ void nodeOrphanRetrySignature;
 void nodeStoreAndForwardContract;
 void queryOptionsContract;
 void queryDetailsContract;
+void serviceAccountContract;
+void variablesContract;
 void egressSessionOptionsContract;
 void fixedConnectionIngressContract;
 void fixedConnectionEgressContract;

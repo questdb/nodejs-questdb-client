@@ -552,6 +552,59 @@ describe("QWP in a real browser", () => {
     }
   });
 
+  it("resolves a relative URL where new WebSocket() does, in a real browser", async () => {
+    // The page's <base> names the server, which the page's own URL does not
+    // reach. A srcdoc frame takes that base over, and its own URL,
+    // about:srcdoc, resolves nothing.
+    const requested: string[] = [];
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    server.on("connection", (socket, request) => {
+      const { pathname } = new URL(request.url ?? "", "http://localhost");
+      requested.push(pathname);
+      if (pathname.endsWith("/read/v1")) socket.send(browserServerInfo());
+      else socket.send(browserIngressServerInfo(1_048_576));
+    });
+    await waitForWebSocketServer(server);
+    const { port } = server.address() as AddressInfo;
+    const page = await browser.newPage();
+    try {
+      await page.goto(assetUrl);
+      await page.setContent(
+        `<base href="http://127.0.0.1:${port}/based/">` +
+          `<iframe srcdoc="<p></p>"></iframe>`,
+      );
+      expect(page.url()).toBe(assetUrl);
+      const iframe = await page.waitForSelector("iframe");
+      for (const frame of [page.mainFrame(), await iframe.contentFrame()]) {
+        requested.length = 0;
+        await frame!.evaluate(async (moduleUrl) => {
+          const native = new WebSocket("native");
+          await new Promise((resolve, reject) => {
+            native.onopen = resolve;
+            native.onerror = () => reject(new Error("native socket failed"));
+          });
+          native.close();
+          const importModule = new Function("url", "return import(url)") as (
+            url: string,
+          ) => Promise<Record<string, any>>;
+          const qwp = await importModule(moduleUrl);
+          const session = await qwp.connectQwpBrowserEgress({ url: "read/v1" });
+          await session.close();
+          const sender = await qwp.connectQwpBrowserSender({ url: "write/v4" });
+          await sender.close();
+        }, assetUrl);
+        expect(requested, frame!.url()).toEqual([
+          "/based/native",
+          "/based/read/v1",
+          "/based/write/v4",
+        ]);
+      }
+    } finally {
+      await page.close();
+      await closeWebSocketServer(server);
+    }
+  });
+
   it("falls back to raw when an older egress server ignores compression", async () => {
     const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     server.on("connection", (socket) => socket.send(browserServerInfo()));
@@ -796,6 +849,12 @@ describe("QWP in a real browser", () => {
           "qwp_max_batch_rows",
         ),
       ).toBe("512");
+      // A browser cannot set X-QWP-Max-Version.
+      expect(
+        new URL(requestedPath!, "http://localhost").searchParams.get(
+          "qwp_max_version",
+        ),
+      ).toBe("3");
       expect(result).toEqual({
         compression: { codec: "zstd", level: 3 },
         level: 3,

@@ -1105,10 +1105,11 @@ describe("QWP Node transport", () => {
       await seed.append({ frameSequence: sequence, payload: payload(1) });
     }
     await seed.acknowledgeThrough(17n);
-    await vi.waitFor(async () =>
-      expect(await assignedReplaySegments(directory)).toHaveLength(2),
-    );
+    // close() finishes the six trims that ACK queued, however slow the disk.
+    // They make 13 fsyncs one after another, which outlasted a one-second poll
+    // on a loaded CI runner.
     await seed.close();
+    expect(await assignedReplaySegments(directory)).toHaveLength(2);
     // Model the lost page: the manifest and the unlinks reached disk, the
     // watermark that justified them did not.
     await writeFile(join(directory, ".ack-watermark"), stranded);
@@ -1141,7 +1142,7 @@ describe("QWP Node transport", () => {
     } finally {
       await rm(rootDirectory, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   it("keeps the ACK watermark when a load fails before it can read the journal", async () => {
     // The sibling test above turns on a failed load's close() dropping a

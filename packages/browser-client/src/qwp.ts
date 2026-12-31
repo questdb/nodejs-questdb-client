@@ -17,6 +17,7 @@ import {
   assertUniformQwpEndpointScheme,
   createQwpFailoverConnectionFactory,
 } from "../../client-core/src/_qwp/_internal/failover";
+import { qwpBrowserBaseUrl } from "../../client-core/src/_qwp/_internal/browser-base-url";
 import { createQwpEgressFailoverConnectionFactory } from "../../client-core/src/_qwp/_internal/egress-routing";
 import {
   qwpCredentialUnavailable,
@@ -40,6 +41,7 @@ import {
   encodeQwpAcceptEncoding,
   isQwpDurableAckWebSocketProtocol,
   QwpEgressCompression,
+  QWP_EGRESS_MAX_VERSION,
   QWP_VERSION,
 } from "../../client-core/src/_qwp/_core";
 import {
@@ -476,8 +478,8 @@ function redactedUrlText(url: URL): string {
 }
 
 function resolveHttpUrl(value: string | URL): URL {
-  const base = globalThis.location?.href;
-  const url = value instanceof URL ? new URL(value) : new URL(value, base);
+  const url =
+    value instanceof URL ? new URL(value) : new URL(value, qwpBrowserBaseUrl());
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new TypeError(
       `browser session bootstrap URL must use HTTP or HTTPS: ${redactedUrlText(url)}`,
@@ -497,6 +499,8 @@ function serviceAccountSql(serviceAccount: string | undefined): string {
 const QWP_BROWSER_HANDSHAKE_PARAM = "qwp_browser_handshake";
 const QWP_ACCEPT_ENCODING_PARAM = "qwp_accept_encoding";
 const QWP_MAX_BATCH_ROWS_PARAM = "qwp_max_batch_rows";
+/** The browser carrier of `X-QWP-Max-Version`, which a browser cannot set. */
+const QWP_MAX_VERSION_PARAM = "qwp_max_version";
 /** The browser carrier of `X-QWP-Owned-By`, which a browser cannot set. */
 const QWP_OWNED_BY_PARAM = "qwp_owned_by";
 /** The upgrade parameters this client adds, none of which REST reads. */
@@ -504,13 +508,15 @@ const QWP_NEGOTIATION_PARAMS = [
   QWP_BROWSER_HANDSHAKE_PARAM,
   QWP_ACCEPT_ENCODING_PARAM,
   QWP_MAX_BATCH_ROWS_PARAM,
+  QWP_MAX_VERSION_PARAM,
   QWP_OWNED_BY_PARAM,
 ] as const;
 
 function defaultBootstrapUrl(endpoint: string | URL): URL {
-  const base = globalThis.location?.href;
   const url =
-    endpoint instanceof URL ? new URL(endpoint) : new URL(endpoint, base);
+    endpoint instanceof URL
+      ? new URL(endpoint)
+      : new URL(endpoint, qwpBrowserBaseUrl());
   if (url.protocol === "ws:") url.protocol = "http:";
   else if (url.protocol === "wss:") url.protocol = "https:";
   else if (url.protocol !== "http:" && url.protocol !== "https:") {
@@ -614,11 +620,13 @@ export interface QwpBrowserWebSocketOptions extends QwpWebSocketConnectOptions {
    * access token. Under a client's `cluster` it authenticates both sides, and
    * a provider is called before every connection attempt of either side.
    *
-   * QuestDB accepts the credential only from a listed origin: a page served
-   * from QuestDB's own origin must be listed too, or keep using
-   * `sessionBootstrap`. It creates no session for the credential and ignores
-   * cookies on the upgrade. Use `wss:`: the credential travels in the opening
-   * HTTP request. Cannot be combined with `sessionBootstrap`.
+   * QuestDB accepts the credential from a listed origin and, if the server
+   * speaks QWP version 3 on queries, from a page on the server's own origin,
+   * which then needs no listing. An older server accepts it only from a listed
+   * origin: a page on the server's own origin must be listed too, or keep using
+   * `sessionBootstrap`. QuestDB creates no session for the credential and
+   * ignores cookies on the upgrade. Use `wss:`: the credential travels in the
+   * opening HTTP request. Cannot be combined with `sessionBootstrap`.
    */
   auth?: QwpBrowserSessionAuthentication | QwpBrowserAuthProvider;
   /**
@@ -969,7 +977,7 @@ function browserNegotiationUrl(
   const url =
     endpoint instanceof URL
       ? new URL(endpoint)
-      : new URL(endpoint, globalThis.location?.href);
+      : new URL(endpoint, qwpBrowserBaseUrl());
   url.searchParams.set(name, value);
   return url;
 }
@@ -1254,7 +1262,13 @@ function connectQwpBrowserEgressEndpoint(
     options.compressionLevel ?? 1,
   );
   const maxBatchRows = validateQwpMaxBatchRows(options.maxBatchRows);
-  let requestEndpoint: string | URL = endpoint;
+  // Asks for the highest query version this client speaks. A server that
+  // does not know the parameter ignores it and runs at version 1.
+  let requestEndpoint: string | URL = browserNegotiationUrl(
+    endpoint,
+    QWP_MAX_VERSION_PARAM,
+    String(QWP_EGRESS_MAX_VERSION),
+  );
   if (acceptEncoding !== undefined) {
     requestEndpoint = browserNegotiationUrl(
       requestEndpoint,
@@ -1278,6 +1292,8 @@ function connectQwpBrowserEgressEndpoint(
     false,
     signal,
     () => ({
+      // A browser cannot read the X-QWP-Version header: the egress routing
+      // replaces this with the version the SERVER_INFO frame carries.
       qwpVersion: QWP_VERSION,
       negotiatedCompression: { codec: "raw", level: 0 },
     }),
@@ -1373,6 +1389,10 @@ export async function connectQwpBrowserEgress(
     // declared row count sizes the decoder scratch on its own.
     options,
     signal,
+    // The bootstrap's qdbServiceAccount cookie opens every connection as this
+    // account, so a server that cannot read the account a query names still
+    // runs a query as it.
+    options.sessionBootstrap?.serviceAccount,
   );
 }
 
@@ -1405,7 +1425,7 @@ function browserClusterEndpoint(
     endpoint,
     route,
     "QWP browser cluster URL",
-    globalThis.location?.href,
+    qwpBrowserBaseUrl(),
   );
 }
 

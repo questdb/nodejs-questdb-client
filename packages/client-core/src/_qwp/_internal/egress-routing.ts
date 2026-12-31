@@ -58,6 +58,9 @@ async function readAndReplayServerInfo(
     if (result.done) {
       throw new QwpSendClosedError(await connection.closed);
     }
+    // Rejects a version this client does not speak, version 2 included, as
+    // the Node upgrade does: a browser, which cannot read X-QWP-Version,
+    // learns the version from this frame alone.
     const serverInfo = decodeQwpEgressMessage(result.value);
     if (serverInfo.kind !== "server-info") {
       throw new QwpProtocolError(
@@ -71,6 +74,10 @@ async function readAndReplayServerInfo(
       connection: prependMessage(connection, result.value, iterator, {
         serverRole,
         serverZone,
+        // Every frame carries the version the upgrade negotiated, SERVER_INFO
+        // first. A browser cannot read the X-QWP-Version upgrade header, so
+        // this is the version both runtimes learn it from.
+        qwpVersion: serverInfo.version,
       }),
       serverRole,
       serverZone,
@@ -99,7 +106,11 @@ function prependMessage(
   connection: QwpBinaryConnection,
   first: Uint8Array,
   iterator: AsyncIterator<Uint8Array>,
-  topology: { readonly serverRole: string; readonly serverZone?: string },
+  topology: {
+    readonly serverRole: string;
+    readonly serverZone?: string;
+    readonly qwpVersion: number;
+  },
 ): QwpBinaryConnection {
   let consumed = false;
   const messages: AsyncIterable<Uint8Array> = {

@@ -2,8 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import { connectQwpBrowserClient } from "../../packages/browser-client/src";
 import {
   encodeQwpFrame,
+  encodeQwpQueryRequest,
   QWP_EGRESS_CAPABILITY,
+  QWP_EGRESS_MAX_VERSION,
   QWP_EGRESS_MESSAGE,
+  QWP_QUERY_FLAG_SERVICE_ACCOUNT,
   QWP_SERVER_ROLE,
   QWP_STATUS,
   QwpByteWriter,
@@ -21,6 +24,7 @@ import {
   designatedTimestamp,
   long,
   symbol as qwpSymbol,
+  writeQwpVarint,
 } from "../../packages/client-core/src/qwp";
 // Internal: neither package root exports the sender factory.
 import { createQwpSender } from "../../packages/client-core/src/_qwp/sender";
@@ -143,6 +147,35 @@ class FakeConnection implements QwpBinaryConnection {
     this.incoming.end();
     this.resolveClosed(info);
   }
+}
+
+/**
+ * A connection that negotiated QWP version 3, as each frame it receives says,
+ * SERVER_INFO included.
+ */
+class Version3FakeConnection extends FakeConnection {
+  override readonly handshake: QwpHandshakeMetadata = {
+    qwpVersion: QWP_EGRESS_MAX_VERSION,
+  };
+
+  override receive(payload: Uint8Array): void {
+    const frame = payload.slice();
+    frame[4] = QWP_EGRESS_MAX_VERSION; // the version byte, after the magic
+    super.receive(frame);
+  }
+}
+
+/**
+ * A terminal frame's payload, `head`, ending with the account the connection
+ * runs as after the query, as on a version 3 connection with QUERY_FLAGS.
+ */
+function reportingServiceAccount(
+  head: QwpByteWriter,
+  serviceAccount: string,
+): Uint8Array {
+  const name = new TextEncoder().encode(serviceAccount);
+  writeQwpVarint(head, name.length);
+  return encodeQwpFrame(head.writeBytes(name).toUint8Array());
 }
 
 class FakeSenderSession implements QwpSenderSession {
@@ -1374,6 +1407,184 @@ describe("QWP pooled client", () => {
     const reused = await client.borrowQuery();
     expect(queryCreations).toBe(1);
     await reused.close();
+    await client.close();
+  });
+
+  /** A client whose one query session names its service account, at version 3. */
+  function singleVersion3Session() {
+    const connection = new Version3FakeConnection("query-0");
+    const client = new QwpClient(
+      {
+        createSender: async () => {
+          throw new Error("sender factory should not run");
+        },
+        createQuerySession: async () => {
+          const session = createQwpEgressSession(connection);
+          connection.receive(
+            serverInfo("node-0", {
+              capabilities: QWP_EGRESS_CAPABILITY.QUERY_FLAGS,
+            }),
+          );
+          await session.ready;
+          return session;
+        },
+      },
+      {
+        senderPoolMin: 0,
+        senderPoolMax: 1,
+        queryPoolMin: 0,
+        queryPoolMax: 1,
+        acquireTimeoutMs: 500,
+      },
+    );
+    return { connection, client };
+  }
+
+  const naming = (requestId: bigint, sql: string, serviceAccount: string) =>
+    encodeQwpQueryRequest({
+      requestId,
+      sql,
+      queryFlags: QWP_QUERY_FLAG_SERVICE_ACCOUNT,
+      serviceAccount,
+    });
+
+  it("starts every lease as the user", async () => {
+    // A borrower's service account lasts for its lease, whether a query or
+    // setServiceAccount() set it, and so does one that the query a returned
+    // lease cancels reports.
+    const { connection, client } = singleVersion3Session();
+    const assuming = await client.borrowQuery();
+    expect(assuming.serviceAccount).toBeNull();
+    const assume = await assuming.query("assume service account analytics");
+    connection.receive(
+      reportingServiceAccount(
+        new QwpByteWriter()
+          .writeUint8(QWP_EGRESS_MESSAGE.EXEC_DONE)
+          .writeBigUint64(assume.requestId)
+          .writeUint8(0) // op type
+          .writeUint8(0), // rows affected
+        "analytics",
+      ),
+    );
+    await assume.completion;
+    expect(assuming.serviceAccount).toBe("analytics");
+    // Still active when the lease returns: the CANCEL drains it, and its
+    // report must not outlive the lease.
+    const active = await assuming.query("select * from long_running()");
+    expect(connection.sent[1]).toEqual(
+      naming(active.requestId, "select * from long_running()", "analytics"),
+    );
+    const releasing = assuming.close();
+    await vi.waitFor(() => expect(connection.sent).toHaveLength(3));
+    expect(connection.sent[2][0]).toBe(QWP_EGRESS_MESSAGE.CANCEL);
+    const cancelled = new TextEncoder().encode("cancelled");
+    connection.receive(
+      reportingServiceAccount(
+        new QwpByteWriter()
+          .writeUint8(QWP_EGRESS_MESSAGE.QUERY_ERROR)
+          .writeBigUint64(active.requestId)
+          .writeUint8(QWP_STATUS.CANCELLED)
+          .writeUint16(cancelled.length)
+          .writeBytes(cancelled),
+        "analytics",
+      ),
+    );
+    await releasing;
+    expect(() => assuming.serviceAccount).toThrow(QwpClientClosedError);
+    expect(() => assuming.setServiceAccount(null)).toThrow(
+      QwpClientClosedError,
+    );
+
+    const setting = await client.borrowQuery();
+    expect(setting.serviceAccount).toBeNull();
+    setting.setServiceAccount("reporting");
+    expect(setting.serviceAccount).toBe("reporting");
+    await setting.close();
+
+    const reused = await client.borrowQuery();
+    expect(reused.serviceAccount).toBeNull();
+    const query = await reused.query("select 1");
+    expect(connection.sent[3]).toEqual(naming(query.requestId, "select 1", ""));
+    connection.receive(
+      reportingServiceAccount(
+        new QwpByteWriter()
+          .writeUint8(QWP_EGRESS_MESSAGE.RESULT_END)
+          .writeBigUint64(query.requestId)
+          .writeUint8(0) // final sequence
+          .writeUint8(0), // total rows
+        "",
+      ),
+    );
+    await query.completion;
+    expect(client.metrics.queries.total).toBe(1);
+    await reused.close();
+    await client.close();
+  });
+
+  it("keeps an account a lease sets while its query runs", async () => {
+    // The running query reports the account it ran as, the user's; the
+    // account the lease set meanwhile is the newer choice.
+    const { connection, client } = singleVersion3Session();
+    const resultEnd = (requestId: bigint, serviceAccount: string) =>
+      reportingServiceAccount(
+        new QwpByteWriter()
+          .writeUint8(QWP_EGRESS_MESSAGE.RESULT_END)
+          .writeBigUint64(requestId)
+          .writeUint8(0) // final sequence
+          .writeUint8(0), // total rows
+        serviceAccount,
+      );
+
+    const lease = await client.borrowQuery();
+    const running = await lease.query("select * from long_running()");
+    lease.setServiceAccount("reporting");
+    connection.receive(resultEnd(running.requestId, ""));
+    await expect(running.completion).resolves.toMatchObject({
+      serviceAccount: "",
+    });
+    expect(lease.serviceAccount).toBe("reporting");
+
+    const next = await lease.query("select 1");
+    expect(connection.sent[1]).toEqual(
+      naming(next.requestId, "select 1", "reporting"),
+    );
+    connection.receive(resultEnd(next.requestId, "reporting"));
+    await next.completion;
+    await lease.close();
+    await client.close();
+  });
+
+  it("does not pass a refusal read after its lease returned to the next lease", async () => {
+    // The first borrower still holds its query when the session is someone
+    // else's. The account the refusal reports, here the one that a browser's
+    // cookie opened the connection as, must not become the next lease's.
+    const { connection, client } = singleVersion3Session();
+    const returned = await client.borrowQuery();
+    returned.setServiceAccount("reporting");
+    const refused = await returned.query("select 1");
+    const message = new TextEncoder().encode("refused");
+    connection.receive(
+      reportingServiceAccount(
+        new QwpByteWriter()
+          .writeUint8(QWP_EGRESS_MESSAGE.QUERY_ERROR)
+          .writeBigUint64(refused.requestId)
+          .writeUint8(QWP_STATUS.SECURITY_ERROR)
+          .writeUint16(message.length)
+          .writeBytes(message),
+        "cookie",
+      ),
+    );
+    await vi.waitFor(() => expect(refused.isDone()).toBe(true));
+    await returned.close();
+
+    const lease = await client.borrowQuery();
+    await expect(refused.completion).rejects.toMatchObject({
+      name: "QwpEgressQueryError",
+      serviceAccount: "cookie",
+    });
+    expect(lease.serviceAccount).toBeNull();
+    const query = await lease.query("select 2");
+    expect(connection.sent[1]).toEqual(naming(query.requestId, "select 2", ""));
     await client.close();
   });
 

@@ -290,11 +290,15 @@ credential.
 
 - Use `wss:`. The credential travels in the upgrade request's
   `Sec-WebSocket-Protocol` header, base64url-encoded but not encrypted.
-- QuestDB accepts the credential only from a listed origin; a page served from
-  QuestDB's own origin must be listed too, or keep using session cookies. It
-  creates no session and ignores cookies on these upgrades, so the connection
-  runs as the credential's own principal; `serviceAccount` assumption is not
-  available this way.
+- QuestDB accepts the credential from a listed origin and, if the server speaks
+  QWP version 3 on queries, from a page on the server's own origin, which then
+  needs no listing. An older server accepts it only from a listed origin: a page
+  on the server's own origin must be listed too, or keep using session cookies.
+- QuestDB creates no session and ignores cookies on these upgrades, so the
+  connection opens as the credential's own principal:
+  `sessionBootstrap.serviceAccount` has no counterpart here, and a sender writes
+  as that principal. Queries can still run as a service account; see the
+  [QWP guide](https://github.com/questdb/nodejs-questdb-client/blob/main/QWP.md#service-accounts).
 - QuestDB never selects the credential as the connection's subprotocol. The
   client treats a server that does as defective and closes the connection
   without retrying or trying another endpoint.
@@ -369,11 +373,20 @@ try {
 Use `queryViews()` for reusable zero-copy result views in allocation-sensitive
 applications. Copy any view that must outlive its batch callback.
 
-Query options `errorPosition`, `stats` and `countRows` report where an error
-points in the SQL string, the query's timings, and the size of the whole
-result; `skipRows` and `maxRows` read it one page at a time. They need a server
-that advertises the `QUERY_DETAILS` capability; see the
-[QWP guide](https://github.com/questdb/nodejs-questdb-client/blob/main/QWP.md#error-positions-statistics-row-counts-and-paging).
+Query options `errorPosition`, `stats`, `countRows` and `designatedTimestamp`
+report where an error points in the SQL string or in the query's `variables`,
+the query's timings, the size of the whole result and its designated timestamp
+column; `skipRows` and `maxRows` read it one page at a time; and
+`omitBinaryValues` leaves the bytes of BINARY values out, as `/exec` does. They
+need a server that advertises the `QUERY_DETAILS` capability, and
+`designatedTimestamp` and `omitBinaryValues` a QWP version 3 connection too; see
+the [QWP guide](https://github.com/questdb/nodejs-questdb-client/blob/main/QWP.md#error-positions-statistics-row-counts-and-paging).
+
+On a server that speaks QWP version 3, `variables` declares variables outside the
+SQL text, as `/exec` does, and `serviceAccount` runs a query, and the session's
+queries after it, as a service account; see
+[variables](https://github.com/questdb/nodejs-questdb-client/blob/main/QWP.md#variables) and
+[service accounts](https://github.com/questdb/nodejs-questdb-client/blob/main/QWP.md#service-accounts).
 
 ## Combined ingestion and query client
 

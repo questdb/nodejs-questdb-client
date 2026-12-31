@@ -13,6 +13,36 @@ export interface QwpFrame extends QwpFrameHeader {
   payload: Uint8Array;
 }
 
+/**
+ * QWP version 2, which this client does not speak. QuestDB 9.4.0 to 9.4.2 and
+ * QuestDB Enterprise 3.3.0 to 3.3.1 negotiate it on the query endpoint for an
+ * earlier wire format: version 1 with SERVER_INFO, and table blocks that carry
+ * a schema mode and a schema id. A server that negotiates it is refused rather
+ * than misread. The version after {@link QWP_VERSION} is version 3.
+ *
+ * @internal Not re-exported from the `_core` barrel.
+ */
+export const QWP_VERSION_2_RETIRED = 2;
+
+/**
+ * Tells whether this client speaks QWP `version` on a connection that asked
+ * for `maxVersion` at most: a version from {@link QWP_VERSION} to
+ * `maxVersion`, other than {@link QWP_VERSION_2_RETIRED}.
+ *
+ * @internal The frame decoder and the Node upgrade share it. Not re-exported
+ * from the `_core` barrel.
+ */
+export function isQwpVersionSupported(
+  version: number,
+  maxVersion: number,
+): boolean {
+  return (
+    version >= QWP_VERSION &&
+    version <= maxVersion &&
+    version !== QWP_VERSION_2_RETIRED
+  );
+}
+
 export function writeQwpFrameHeader(
   writer: QwpByteWriter,
   header: Omit<QwpFrameHeader, "version"> & { version?: number },
@@ -68,7 +98,26 @@ export function encodeQwpFrame(
   return writer.toUint8Array();
 }
 
+/** Decodes one QWP frame of version 1, the version ingress speaks. */
 export function decodeQwpFrame(bytes: Uint8Array): QwpFrame {
+  // One parameter, as published: `map()` and `Array.from()` pass the index as
+  // a second argument, which a version bound would read, rejecting the frame.
+  return decodeQwpFrameUpTo(bytes, QWP_VERSION);
+}
+
+/**
+ * Decodes one QWP frame of a version this client speaks up to `maxVersion`,
+ * as {@link isQwpVersionSupported} tells them, so never one of version 2. A
+ * connection runs at one version, so its caller checks that each frame carries
+ * the version the connection negotiated.
+ *
+ * @internal The egress decoder reads frames of every version the query
+ * endpoint may negotiate with it. Not re-exported from the `_core` barrel.
+ */
+export function decodeQwpFrameUpTo(
+  bytes: Uint8Array,
+  maxVersion: number,
+): QwpFrame {
   if (bytes.length < QWP_HEADER_SIZE) {
     throw new QwpProtocolError("QWP frame is shorter than its 12-byte header");
   }
@@ -80,7 +129,7 @@ export function decodeQwpFrame(bytes: Uint8Array): QwpFrame {
     );
   }
   const version = reader.readUint8("QWP version");
-  if (version !== QWP_VERSION) {
+  if (!isQwpVersionSupported(version, maxVersion)) {
     throw new QwpProtocolError(`unsupported QWP version ${version}`);
   }
   const flags = reader.readUint8("QWP flags");
