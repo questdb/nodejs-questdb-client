@@ -2007,9 +2007,10 @@ const report = await session.query(sql, { serviceAccount: "reporting" });
   the account or for any other reason, the session keeps the account it had: the
   next query without the option runs as that one. When the query succeeds, the
   session runs as the option's account from then on. A query cancelled while it
-  runs, also by its timeout or by leaving its iteration, counts like one that
-  succeeded: the server may have finished it before it heard the `CANCEL`. That
-  holds even if its connection is replaced or lost before the server ends it.
+  runs, also by its timeout, by leaving its iteration or by a `queryViews()`
+  callback that throws, counts like one that succeeded: the server may have
+  finished it before it heard the `CANCEL`. That holds even if its connection is
+  replaced or lost before the server ends it.
 - The server reports the account the connection runs as with the last frame of
   each query, before its `completion` settles: `session.serviceAccount` reads
   it, and a completion and a `QwpEgressQueryError` carry it as

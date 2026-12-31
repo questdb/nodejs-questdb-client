@@ -278,10 +278,11 @@ export interface QwpEgressQueryOptions {
    * the connection opened as. The server checks that the user may assume the
    * account, and the query fails when not. A query that fails, for that or any
    * other reason, leaves the session the account it had. After one that
-   * succeeds, or is cancelled while it runs, the session runs as the account
-   * the server reports, as after any query, or as the one named here if the
-   * connection of a cancelled query ends before the server reports any. For a
-   * pool of sessions that share one account: name it with each query.
+   * succeeds, or is cancelled while it runs, also by its timeout, by leaving its
+   * iteration or by a `queryViews()` callback that throws, the session runs as
+   * the account the server reports, as after any query, or as the one named here
+   * if the connection of a cancelled query ends before the server reports any.
+   * For a pool of sessions that share one account: name it with each query.
    *
    * The name goes to the server verbatim, and must not hold a lone UTF-16
    * surrogate. A name needs a server that speaks QWP version 3 and advertises
@@ -1757,18 +1758,19 @@ export class QwpEgressSession implements QwpEgressQueryControl {
    * not learn that later statements run as another account. The session then
    * keeps its account, and the next query that names the refused one fails too.
    * The session also keeps its account when a query fails whose options named
-   * one, for whatever reason, while one cancelled as it runs counts like one
-   * that succeeds, even if its connection ends before the server has reported
-   * its account. The server reports the account with the last frame of each
-   * query, before the query's `completion` settles, and the session names it
-   * with each query, so it holds across failover reconnects. A report does not
-   * undo a {@link setServiceAccount} call made after its query was sent, or
-   * after `query()` was called with an account in its options: the account set
-   * then is the newer choice. A session whose connection opened as a service
-   * account reads that account once a query has reported it. On such a
-   * connection, `EXIT SERVICE ACCOUNT` lasts until the next query, which runs
-   * as the account the connection opened as again: only an `/exec` request can
-   * clear the cookie.
+   * one, for whatever reason, while one cancelled as it runs, also by its
+   * timeout, by leaving its iteration or by a {@link queryViews} callback that
+   * throws, counts like one that succeeds, even if its connection ends before
+   * the server has reported its account. The server reports the account with
+   * the last frame of each query, before the query's `completion` settles, and
+   * the session names it with each query, so it holds across failover
+   * reconnects. A report does not undo a {@link setServiceAccount} call made
+   * after its query was sent, or after `query()` was called with an account in
+   * its options: the account set then is the newer choice. A session whose
+   * connection opened as a service account reads that account once a query has
+   * reported it. On such a connection, `EXIT SERVICE ACCOUNT` lasts until the
+   * next query, which runs as the account the connection opened as again: only
+   * an `/exec` request can clear the cookie.
    *
    * This needs a server that speaks QWP version 3 and advertises QUERY_FLAGS.
    * Any other reads and reports no account: it runs a query as the account the
